@@ -1,0 +1,140 @@
+name: Build Defect Note Database (Android 14 APK)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-14-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install web dependencies
+        run: bun install --frozen-lockfile || npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Type check
+        run: npm run lint
+
+      - name: Build production web bundle
+        run: npm run build
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Preserve Android signing keystore for in-place APK updates
+        uses: actions/cache@v4
+        with:
+          path: ~/.android
+          key: royal-fan-defectnote-db-keystore-v1
+
+      - name: Configure Android 14 SDK (API 34)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER=$(command -v sdkmanager || find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            if [ ! -d "$SDK_ROOT/platforms/android-34" ]; then
+              yes | "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" >/dev/null
+            fi
+          fi
+
+      - name: Generate Capacitor Android 14 project
+        run: |
+          bun add @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0 @capacitor/filesystem@^6.0.0 @capacitor/share@^6.0.0 || npm install --legacy-peer-deps @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0 @capacitor/filesystem@^6.0.0 @capacitor/share@^6.0.0
+          npx cap add android
+
+      - name: Configure Android 14 SDK, Red Royal icon & version bump
+        run: |
+          if [ -f android/variables.gradle ]; then
+            sed -i 's/minSdkVersion = [0-9]*/minSdkVersion = 24/' android/variables.gradle
+            sed -i 's/compileSdkVersion = [0-9]*/compileSdkVersion = 34/' android/variables.gradle
+            sed -i 's/targetSdkVersion = [0-9]*/targetSdkVersion = 34/' android/variables.gradle
+          fi
+
+          if [ -f android/app/build.gradle ]; then
+            NEW_VC=$((100 + GITHUB_RUN_NUMBER))
+            NEW_VN="2.0.${GITHUB_RUN_NUMBER}"
+            sed -i "s/versionCode [0-9]*/versionCode $NEW_VC/" android/app/build.gradle
+            sed -i "s/versionName \"[^\"]*\"/versionName \"$NEW_VN\"/" android/app/build.gradle
+          fi
+
+          command -v convert >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick)
+
+          rm -f android/app/src/main/res/drawable*/ic_launcher_foreground*
+          mkdir -p android/app/src/main/res/values
+          cat <<'EOF' > android/app/src/main/res/values/ic_launcher_background.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#FFFFFF</color>
+          </resources>
+          EOF
+
+          mkdir -p android/app/src/main/res/mipmap-anydpi-v26
+          cat <<'EOF' > android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background"/>
+              <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+          </adaptive-icon>
+          EOF
+          cp android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+
+          LOGO_SRC="public/assets/aistudio/images_c0a7cd1d.png"
+          if [ ! -f "$LOGO_SRC" ]; then
+            LOGO_SRC="public/pwa-512x512.png"
+          fi
+
+          if [ -f "$LOGO_SRC" ] && command -v convert >/dev/null 2>&1; then
+            for pair in "mdpi:48:108" "hdpi:72:162" "xhdpi:96:216" "xxhdpi:144:324" "xxxhdpi:192:432"; do
+              IFS=: read -r d sz fg <<< "$pair"
+              mkdir -p "android/app/src/main/res/mipmap-$d"
+              pad=$((sz * 84 / 100))
+              fg_logo=$((fg * 72 / 100))
+              convert "$LOGO_SRC" -background white -gravity center -resize "${pad}x${pad}" -extent "${sz}x${sz}" "android/app/src/main/res/mipmap-$d/ic_launcher.png"
+              convert "$LOGO_SRC" -background white -gravity center -resize "${pad}x${pad}" -extent "${sz}x${sz}" "android/app/src/main/res/mipmap-$d/ic_launcher_round.png"
+              convert "$LOGO_SRC" -background none -gravity center -resize "${fg_logo}x${fg_logo}" -extent "${fg}x${fg}" "android/app/src/main/res/mipmap-$d/ic_launcher_foreground.png"
+            done
+          fi
+
+          npx cap sync android
+
+      - name: Build Android 14 APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../Defect-Note-Database-Android14.apk
+
+      - name: Upload Android 14 APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: defect-note-database-android14-apk
+          path: Defect-Note-Database-Android14.apk
+
+      - name: Publish Android 14 APK release
+        uses: softprops/action-gh-release@v2
+        continue-on-error: true
+        with:
+          tag_name: android14-latest
+          name: Defect Note Database — Android 14 APK
+          body: Installable Android 14 (API 34) APK for Defect Note Database — Royal Fan Industry (v2.0).
+          files: Defect-Note-Database-Android14.apk

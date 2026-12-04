@@ -1,0 +1,581 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isSignedIn() {
+      return request.auth != null &&
+        request.auth.token.firebase.sign_in_provider != 'anonymous' &&
+        (
+          request.auth.token.firebase.sign_in_provider == 'password' ||
+          request.auth.token.email_verified == true
+        );
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidMemberList(listVal) {
+      return listVal is list &&
+        listVal.size() >= 1 &&
+        listVal.size() <= 20 &&
+        listVal[0] is string &&
+        listVal[0].size() >= 1 &&
+        listVal[0].size() <= 128;
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+        (
+          get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid ||
+          request.auth.uid in get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids
+        );
+    }
+
+    function isWorkspaceOwner(workspaceId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+        get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidWorkspace(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'activeSection', 'nextSerial',
+          'lineEnabled', 'pinEnabled', 'editDeletePin',
+          'validationLockEnabled', 'settingsLockEnabled', 'settingsPassword',
+          'memberUids', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'name', 'activeSection', 'nextSerial',
+          'lineEnabled', 'pinEnabled', 'editDeletePin',
+          'validationLockEnabled', 'settingsLockEnabled', 'settingsPassword',
+          'memberUids', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.activeSection is string && data.activeSection.size() <= 120 &&
+        data.nextSerial is int && data.nextSerial >= 1 && data.nextSerial <= 99999999 &&
+        data.lineEnabled is bool &&
+        data.pinEnabled is bool &&
+        data.editDeletePin is string && data.editDeletePin.size() == 4 && data.editDeletePin.matches('^\\d{4}$') &&
+        data.validationLockEnabled is bool &&
+        data.settingsLockEnabled is bool &&
+        data.settingsPassword is string && data.settingsPassword.size() >= 4 && data.settingsPassword.size() <= 64 &&
+        isValidMemberList(data.memberUids) &&
+        data.ownerId in data.memberUids &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProductModel(data) {
+      return data.keys().hasAll(['id', 'workspaceOwnerId', 'memberUids', 'name', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'workspaceOwnerId', 'memberUids', 'name', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.workspaceOwnerId) &&
+        isValidMemberList(data.memberUids) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.status in ['Active', 'Discontinued'] &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPartSpec(data) {
+      return data.keys().hasAll([
+          'id', 'workspaceOwnerId', 'memberUids', 'name',
+          'compatibleModelIds', 'allowedDispositions', 'active',
+          'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workspaceOwnerId', 'memberUids', 'name',
+          'compatibleModelIds', 'allowedDispositions', 'active',
+          'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.workspaceOwnerId) &&
+        isValidMemberList(data.memberUids) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.compatibleModelIds is list && data.compatibleModelIds.size() <= 200 &&
+        (data.compatibleModelIds.size() == 0 || (data.compatibleModelIds[0] is string && data.compatibleModelIds[0].size() <= 128)) &&
+        data.allowedDispositions is list && data.allowedDispositions.size() >= 1 && data.allowedDispositions.size() <= 2 &&
+        data.allowedDispositions.hasOnly(['Rejected', 'Rework']) &&
+        data.active is bool &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSection(data) {
+      return data.keys().hasAll(['id', 'workspaceOwnerId', 'memberUids', 'name', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'workspaceOwnerId', 'memberUids', 'name', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.workspaceOwnerId) &&
+        isValidMemberList(data.memberUids) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.active is bool &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLine(data) {
+      return data.keys().hasAll(['id', 'workspaceOwnerId', 'memberUids', 'name', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'workspaceOwnerId', 'memberUids', 'name', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.workspaceOwnerId) &&
+        isValidMemberList(data.memberUids) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.active is bool &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDefectNote(data) {
+      return data.keys().hasAll([
+          'id', 'workspaceOwnerId', 'memberUids', 'defectCode',
+          'inspectionDate', 'sectionName', 'line', 'modelId', 'partId',
+          'stage', 'disposition', 'affectedQty', 'dispositionReason',
+          'responsibleSection', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workspaceOwnerId', 'memberUids', 'defectCode',
+          'inspectionDate', 'sectionName', 'line', 'modelId', 'partId',
+          'stage', 'disposition', 'affectedQty', 'dispositionReason',
+          'responsibleSection', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.workspaceOwnerId) &&
+        isValidMemberList(data.memberUids) &&
+        data.defectCode is string && data.defectCode.size() <= 32 && data.defectCode.matches('^[0-9]*$') &&
+        data.inspectionDate is string && data.inspectionDate.size() == 10 && data.inspectionDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.sectionName is string && data.sectionName.size() <= 120 &&
+        data.line is string && data.line.size() <= 80 &&
+        isValidId(data.modelId) &&
+        isValidId(data.partId) &&
+        data.stage in ['Before', 'After'] &&
+        data.disposition in ['Rejected', 'Rework'] &&
+        data.affectedQty is int && data.affectedQty >= 1 && data.affectedQty <= 1000000 &&
+        data.dispositionReason is string && data.dispositionReason.size() >= 2 && data.dispositionReason.size() <= 500 &&
+        data.responsibleSection is string && data.responsibleSection.size() >= 1 && data.responsibleSection.size() <= 120 &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSummaryFilter(f) {
+      return f is map &&
+        f.keys().hasAll(['datePreset', 'startDate', 'endDate', 'line', 'modelId', 'partId', 'stage', 'disposition', 'responsibleSection']) &&
+        f.keys().hasOnly(['datePreset', 'startDate', 'endDate', 'line', 'modelId', 'partId', 'stage', 'disposition', 'responsibleSection']) &&
+        f.datePreset in ['today', '7d', '30d', 'all', 'custom'] &&
+        f.startDate is string && f.startDate.size() <= 20 &&
+        f.endDate is string && f.endDate.size() <= 20 &&
+        f.line is string && f.line.size() <= 80 &&
+        f.modelId is string && f.modelId.size() <= 128 &&
+        f.partId is string && f.partId.size() <= 128 &&
+        f.stage in ['Before', 'After', 'ALL'] &&
+        f.disposition in ['Rejected', 'Rework', 'ALL'] &&
+        f.responsibleSection is string && f.responsibleSection.size() <= 120;
+    }
+
+    function isValidSnapshot(data) {
+      return data.keys().hasAll([
+          'id', 'workspaceOwnerId', 'memberUids', 'title', 'generatedAt',
+          'filter', 'totalNotes', 'totalUnits', 'rejectedUnits', 'reworkUnits',
+          'reportText', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workspaceOwnerId', 'memberUids', 'title', 'generatedAt',
+          'filter', 'totalNotes', 'totalUnits', 'rejectedUnits', 'reworkUnits',
+          'reportText', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.workspaceOwnerId) &&
+        isValidMemberList(data.memberUids) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.generatedAt is string && data.generatedAt.size() >= 1 && data.generatedAt.size() <= 64 &&
+        isValidSummaryFilter(data.filter) &&
+        data.totalNotes is int && data.totalNotes >= 0 && data.totalNotes <= 1000000 &&
+        data.totalUnits is int && data.totalUnits >= 0 && data.totalUnits <= 100000000 &&
+        data.rejectedUnits is int && data.rejectedUnits >= 0 && data.rejectedUnits <= 100000000 &&
+        data.reworkUnits is int && data.reworkUnits >= 0 && data.reworkUnits <= 100000000 &&
+        data.reportText is string && data.reportText.size() <= 20000 &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserWorkspaceLink(data) {
+      return data.keys().hasAll(['uid', 'workspaceId', 'username', 'sectionName', 'role', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'workspaceId', 'username', 'sectionName', 'role', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        isValidId(data.workspaceId) &&
+        data.username is string && data.username.size() >= 1 && data.username.size() <= 80 &&
+        data.sectionName is string && data.sectionName.size() <= 120 &&
+        data.role in ['owner', 'section'] &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSectionAccount(data) {
+      return data.keys().hasAll([
+          'id', 'workspaceOwnerId', 'memberUids', 'username',
+          'email', 'sectionName', 'active', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workspaceOwnerId', 'memberUids', 'username',
+          'email', 'sectionName', 'active', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.workspaceOwnerId) &&
+        isValidMemberList(data.memberUids) &&
+        data.username is string && data.username.size() >= 1 && data.username.size() <= 80 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.sectionName is string && data.sectionName.size() >= 1 && data.sectionName.size() <= 120 &&
+        data.active is bool &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /userWorkspaces/{targetUid} {
+      allow get: if isSignedIn() && isValidId(targetUid) && request.auth.uid == targetUid;
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidId(targetUid) &&
+        isValidUserWorkspaceLink(incoming()) &&
+        incoming().uid == targetUid &&
+        incoming().updatedAt == request.time &&
+        (
+          (request.auth.uid == targetUid && incoming().role == 'owner' && incoming().workspaceId == request.auth.uid) ||
+          (isWorkspaceOwner(incoming().workspaceId) && incoming().role == 'section')
+        );
+      allow update: if isSignedIn() &&
+        isValidId(targetUid) &&
+        isValidUserWorkspaceLink(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().workspaceId == existing().workspaceId &&
+        incoming().updatedAt == request.time &&
+        (
+          (request.auth.uid == targetUid && incoming().role == existing().role) ||
+          (isWorkspaceOwner(existing().workspaceId) && existing().role == 'section')
+        );
+      allow delete: if isSignedIn() &&
+        isValidId(targetUid) &&
+        (
+          request.auth.uid == targetUid ||
+          (resource != null && existing().workspaceId is string && isWorkspaceOwner(existing().workspaceId))
+        );
+    }
+
+    match /workspaces/{workspaceId} {
+      allow get: if isSignedIn() &&
+        isValidId(workspaceId) &&
+        (
+          workspaceId == request.auth.uid ||
+          (resource != null && (existing().ownerId == request.auth.uid || request.auth.uid in existing().memberUids))
+        );
+
+      allow list: if isSignedIn() &&
+        (existing().ownerId == request.auth.uid || request.auth.uid in existing().memberUids);
+
+      allow create: if isSignedIn() &&
+        isValidId(workspaceId) &&
+        workspaceId == request.auth.uid &&
+        isValidWorkspace(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(workspaceId) &&
+        isValidWorkspace(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            existing().ownerId == request.auth.uid && (
+              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'activeSection', 'updatedAt']) ||
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'lineEnabled', 'pinEnabled', 'editDeletePin',
+                'validationLockEnabled', 'settingsLockEnabled', 'settingsPassword', 'updatedAt'
+              ]) ||
+              incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+            )
+          ) ||
+          (
+            (existing().ownerId == request.auth.uid || request.auth.uid in existing().memberUids) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['nextSerial', 'updatedAt']) &&
+            incoming().nextSerial >= existing().nextSerial
+          )
+        );
+
+      allow delete: if false;
+
+      match /sectionAccounts/{accountId} {
+        allow get: if isValidId(workspaceId) && isValidId(accountId) && isWorkspaceMember(workspaceId);
+        allow list: if isSignedIn() &&
+          (existing().workspaceOwnerId == request.auth.uid || request.auth.uid in existing().memberUids);
+
+        allow create: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(accountId) &&
+          isValidSectionAccount(incoming()) &&
+          incoming().id == accountId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceOwner(workspaceId) &&
+          incoming().workspaceOwnerId == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId &&
+          incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(accountId) &&
+          isValidSectionAccount(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().workspaceOwnerId == existing().workspaceOwnerId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceOwner(workspaceId) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['sectionName', 'active', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+          );
+
+        allow delete: if isValidId(workspaceId) && isValidId(accountId) && isWorkspaceOwner(workspaceId);
+      }
+
+      match /models/{modelId} {
+        allow get: if isValidId(workspaceId) && isValidId(modelId) && isWorkspaceMember(workspaceId);
+        allow list: if isSignedIn() &&
+          (existing().workspaceOwnerId == request.auth.uid || request.auth.uid in existing().memberUids);
+
+        allow create: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(modelId) &&
+          isValidProductModel(incoming()) &&
+          incoming().id == modelId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId) &&
+          incoming().workspaceOwnerId == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId &&
+          incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(modelId) &&
+          isValidProductModel(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().workspaceOwnerId == existing().workspaceOwnerId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'updatedAt']) ||
+            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+          );
+
+        allow delete: if isValidId(workspaceId) && isValidId(modelId) && isWorkspaceOwner(workspaceId);
+      }
+
+      match /parts/{partId} {
+        allow get: if isValidId(workspaceId) && isValidId(partId) && isWorkspaceMember(workspaceId);
+        allow list: if isSignedIn() &&
+          (existing().workspaceOwnerId == request.auth.uid || request.auth.uid in existing().memberUids);
+
+        allow create: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(partId) &&
+          isValidPartSpec(incoming()) &&
+          incoming().id == partId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId) &&
+          incoming().workspaceOwnerId == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId &&
+          incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(partId) &&
+          isValidPartSpec(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().workspaceOwnerId == existing().workspaceOwnerId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'compatibleModelIds', 'allowedDispositions', 'active', 'updatedAt']) ||
+            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+          );
+
+        allow delete: if isValidId(workspaceId) && isValidId(partId) && isWorkspaceOwner(workspaceId);
+      }
+
+      match /sections/{sectionId} {
+        allow get: if isValidId(workspaceId) && isValidId(sectionId) && isWorkspaceMember(workspaceId);
+        allow list: if isSignedIn() &&
+          (existing().workspaceOwnerId == request.auth.uid || request.auth.uid in existing().memberUids);
+
+        allow create: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(sectionId) &&
+          isValidSection(incoming()) &&
+          incoming().id == sectionId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId) &&
+          incoming().workspaceOwnerId == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId &&
+          incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(sectionId) &&
+          isValidSection(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().workspaceOwnerId == existing().workspaceOwnerId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'active', 'updatedAt']) ||
+            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+          );
+
+        allow delete: if isValidId(workspaceId) && isValidId(sectionId) && isWorkspaceOwner(workspaceId);
+      }
+
+      match /lines/{lineId} {
+        allow get: if isValidId(workspaceId) && isValidId(lineId) && isWorkspaceMember(workspaceId);
+        allow list: if isSignedIn() &&
+          (existing().workspaceOwnerId == request.auth.uid || request.auth.uid in existing().memberUids);
+
+        allow create: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(lineId) &&
+          isValidLine(incoming()) &&
+          incoming().id == lineId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId) &&
+          incoming().workspaceOwnerId == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId &&
+          incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(lineId) &&
+          isValidLine(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().workspaceOwnerId == existing().workspaceOwnerId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'active', 'updatedAt']) ||
+            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+          );
+
+        allow delete: if isValidId(workspaceId) && isValidId(lineId) && isWorkspaceMember(workspaceId);
+      }
+
+      match /notes/{noteId} {
+        allow get: if isValidId(workspaceId) && isValidId(noteId) && isWorkspaceMember(workspaceId);
+        allow list: if isSignedIn() &&
+          (existing().workspaceOwnerId == request.auth.uid || request.auth.uid in existing().memberUids);
+
+        allow create: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(noteId) &&
+          isValidDefectNote(incoming()) &&
+          incoming().id == noteId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId) &&
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId)/models/$(incoming().modelId)) &&
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId)/parts/$(incoming().partId)) &&
+          incoming().workspaceOwnerId == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId &&
+          incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(noteId) &&
+          isValidDefectNote(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().workspaceOwnerId == existing().workspaceOwnerId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId) &&
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId)/models/$(incoming().modelId)) &&
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId)/parts/$(incoming().partId)) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'defectCode', 'inspectionDate', 'sectionName', 'line',
+              'modelId', 'partId', 'stage', 'disposition',
+              'affectedQty', 'dispositionReason', 'responsibleSection', 'updatedAt'
+            ]) ||
+            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+          );
+
+        allow delete: if isValidId(workspaceId) && isValidId(noteId) && isWorkspaceMember(workspaceId);
+      }
+
+      match /snapshots/{snapshotId} {
+        allow get: if isValidId(workspaceId) && isValidId(snapshotId) && isWorkspaceMember(workspaceId);
+        allow list: if isSignedIn() &&
+          (existing().workspaceOwnerId == request.auth.uid || request.auth.uid in existing().memberUids);
+
+        allow create: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(snapshotId) &&
+          isValidSnapshot(incoming()) &&
+          incoming().id == snapshotId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId) &&
+          incoming().workspaceOwnerId == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId &&
+          incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(snapshotId) &&
+          isValidSnapshot(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().workspaceOwnerId == existing().workspaceOwnerId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceOwner(workspaceId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']);
+
+        allow delete: if isValidId(workspaceId) && isValidId(snapshotId) && isWorkspaceMember(workspaceId);
+      }
+    }
+  }
+}

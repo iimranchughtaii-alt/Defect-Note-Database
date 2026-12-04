@@ -1,0 +1,1289 @@
+import {
+  Timestamp,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import { OperationType, db, handleFirestoreError } from '../firebase';
+import {
+  DefectNote,
+  PartSpec,
+  ProductModel,
+  ProductionLineSpec,
+  ResponsibleSectionSpec,
+  SavedSummarySnapshot,
+  SecuritySettings,
+} from '../types/qc';
+
+export interface CloudWorkspaceDoc {
+  workspaceId: string;
+  ownerId: string;
+  name: string;
+  activeSection: string;
+  nextSerial: number;
+  memberUids: string[];
+  security: SecuritySettings;
+}
+
+export interface WorkspaceSeedPayload {
+  activeSection: string;
+  nextSerial: number;
+  security: SecuritySettings;
+  models: ProductModel[];
+  parts: PartSpec[];
+  sections: ResponsibleSectionSpec[];
+  lines: ProductionLineSpec[];
+  notes: DefectNote[];
+  snapshots: SavedSummarySnapshot[];
+}
+
+export interface UserWorkspaceLink {
+  uid: string;
+  workspaceId: string;
+  username: string;
+  sectionName: string;
+  role: 'owner' | 'section';
+}
+
+export interface SectionAccountSpec {
+  id: string;
+  username: string;
+  email: string;
+  sectionName: string;
+  active: boolean;
+  updatedAt: string;
+}
+
+export interface WorkspaceCallbacks {
+  onWorkspace: (ws: CloudWorkspaceDoc) => void;
+  onModels: (models: ProductModel[]) => void;
+  onParts: (parts: PartSpec[]) => void;
+  onSections: (sections: ResponsibleSectionSpec[]) => void;
+  onLines: (lines: ProductionLineSpec[]) => void;
+  onNotes: (notes: DefectNote[]) => void;
+  onSnapshots: (snapshots: SavedSummarySnapshot[]) => void;
+  onSectionAccounts?: (accounts: SectionAccountSpec[]) => void;
+  onError?: (err: Error) => void;
+}
+
+function sanitizeId(raw: string, fallbackPrefix = 'item'): string {
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128);
+  return cleaned || `${fallbackPrefix}-${Date.now()}`;
+}
+
+function clampString(val: unknown, maxLen: number): string {
+  return typeof val === 'string' ? val.trim().slice(0, maxLen) : '';
+}
+
+function toIsoString(ts: unknown): string {
+  if (ts instanceof Timestamp) {
+    return ts.toDate().toISOString();
+  }
+  if (ts && typeof (ts as { toDate?: () => Date }).toDate === 'function') {
+    try {
+      return (ts as { toDate: () => Date }).toDate().toISOString();
+    } catch {
+      // Fallback below
+    }
+  }
+  if (typeof ts === 'string' && ts.trim()) {
+    return ts;
+  }
+  return new Date().toISOString();
+}
+
+function normalizeMemberUids(memberUids: string[], ownerId: string): string[] {
+  const unique = Array.from(
+    new Set([ownerId, ...memberUids.map((u) => sanitizeId(u, 'uid'))])
+  ).slice(0, 20);
+  return unique;
+}
+
+function isOfflineOrNetworkError(error: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return true;
+  }
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return (
+    msg.includes('unavailable') ||
+    msg.includes('network') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('offline')
+  );
+}
+
+function assertNotPermissionError(error: unknown, op: OperationType, path: string): void {
+  if (!isOfflineOrNetworkError(error)) {
+    handleFirestoreError(error, op, path);
+  }
+}
+
+export async function ensureUserWorkspace(
+  uid: string,
+  seed: WorkspaceSeedPayload
+): Promise<CloudWorkspaceDoc> {
+  const wsId = sanitizeId(uid, 'ws');
+  const wsPath = `workspaces/${wsId}`;
+  const wsRef = doc(db, 'workspaces', wsId);
+
+  let existingSnap;
+  try {
+    existingSnap = await getDoc(wsRef);
+  } catch (error) {
+    if (isOfflineOrNetworkError(error)) {
+      return {
+        workspaceId: wsId,
+        ownerId: wsId,
+        name: 'Defect Note Database',
+        activeSection: clampString(seed.activeSection, 120),
+        nextSerial: Math.max(1, Math.min(99999999, Math.floor(seed.nextSerial || 1))),
+        memberUids: [wsId],
+        security: seed.security,
+      };
+    }
+    handleFirestoreError(error, OperationType.GET, wsPath);
+  }
+
+  if (existingSnap.exists()) {
+    const data = existingSnap.data();
+    return {
+      workspaceId: wsId,
+      ownerId: String(data.ownerId || wsId),
+      name: String(data.name || 'Defect Note Database'),
+      activeSection: String(data.activeSection || ''),
+      nextSerial: Number.isInteger(data.nextSerial) ? data.nextSerial : 1,
+      memberUids: Array.isArray(data.memberUids) ? data.memberUids.map(String) : [wsId],
+      security: {
+        lineEnabled: data.lineEnabled !== false,
+        pinEnabled: data.pinEnabled !== false,
+        editDeletePin: /^\d{4}$/.test(String(data.editDeletePin || ''))
+          ? String(data.editDeletePin)
+          : '1234',
+        validationLockEnabled: data.validationLockEnabled !== false,
+        settingsLockEnabled: data.settingsLockEnabled !== false,
+        settingsPassword: String(data.settingsPassword || '1234'),
+        validationPassword: String(data.settingsPassword || '1234'),
+        sectionLockEnabled: false,
+        sectionPassword: String(data.settingsPassword || '1234'),
+      },
+    };
+  }
+
+  const safePin = /^\d{4}$/.test(seed.security.editDeletePin)
+    ? seed.security.editDeletePin
+    : '1234';
+  const safePass =
+    seed.security.settingsPassword.trim().length >= 4
+      ? seed.security.settingsPassword.trim().slice(0, 64)
+      : '1234';
+  const safeNextSerial = Math.max(1, Math.min(99999999, Math.floor(seed.nextSerial || 1)));
+  const memberUids = [wsId];
+
+  try {
+    await setDoc(wsRef, {
+      ownerId: wsId,
+      name: 'Defect Note Database',
+      activeSection: clampString(seed.activeSection, 120),
+      nextSerial: safeNextSerial,
+      lineEnabled: seed.security.lineEnabled !== false,
+      pinEnabled: seed.security.pinEnabled !== false,
+      editDeletePin: safePin,
+      validationLockEnabled: seed.security.validationLockEnabled !== false,
+      settingsLockEnabled: seed.security.settingsLockEnabled !== false,
+      settingsPassword: safePass,
+      memberUids,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isOfflineOrNetworkError(error)) {
+      return {
+        workspaceId: wsId,
+        ownerId: wsId,
+        name: 'Defect Note Database',
+        activeSection: clampString(seed.activeSection, 120),
+        nextSerial: safeNextSerial,
+        memberUids,
+        security: {
+          ...seed.security,
+          editDeletePin: safePin,
+          settingsPassword: safePass,
+          validationPassword: safePass,
+          sectionPassword: safePass,
+        },
+      };
+    }
+    handleFirestoreError(error, OperationType.CREATE, wsPath);
+  }
+
+  // Seed initial models, parts, sections, and lines first (before notes, so exists() checks pass)
+  const validModelIds = new Set<string>();
+  const validPartIds = new Set<string>();
+
+  for (const m of seed.models) {
+    const id = sanitizeId(m.id, 'model');
+    validModelIds.add(id);
+    const path = `${wsPath}/models/${id}`;
+    try {
+      await setDoc(doc(db, 'workspaces', wsId, 'models', id), {
+        id,
+        workspaceOwnerId: wsId,
+        memberUids,
+        name: clampString(m.name, 120) || 'Unnamed Model',
+        status: m.status === 'Discontinued' ? 'Discontinued' : 'Active',
+        createdBy: wsId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  }
+
+  for (const p of seed.parts) {
+    const id = sanitizeId(p.id, 'part');
+    validPartIds.add(id);
+    const path = `${wsPath}/parts/${id}`;
+    try {
+      await setDoc(doc(db, 'workspaces', wsId, 'parts', id), {
+        id,
+        workspaceOwnerId: wsId,
+        memberUids,
+        name: clampString(p.name, 120) || 'Unnamed Part',
+        compatibleModelIds: (p.compatibleModelIds || [])
+          .map((mid) => sanitizeId(mid, 'model'))
+          .slice(0, 200),
+        allowedDispositions: ['Rejected', 'Rework'],
+        active: p.active !== false,
+        createdBy: wsId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  }
+
+  for (const sec of seed.sections) {
+    const id = sanitizeId(sec.id, 'sec');
+    const path = `${wsPath}/sections/${id}`;
+    try {
+      await setDoc(doc(db, 'workspaces', wsId, 'sections', id), {
+        id,
+        workspaceOwnerId: wsId,
+        memberUids,
+        name: clampString(sec.name, 120) || 'Section',
+        active: sec.active !== false,
+        createdBy: wsId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  }
+
+  for (const ln of seed.lines) {
+    const id = sanitizeId(ln.id, 'line');
+    const path = `${wsPath}/lines/${id}`;
+    try {
+      await setDoc(doc(db, 'workspaces', wsId, 'lines', id), {
+        id,
+        workspaceOwnerId: wsId,
+        memberUids,
+        name: clampString(ln.name, 80) || 'AC Line',
+        active: ln.active !== false,
+        createdBy: wsId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  }
+
+  for (const n of seed.notes) {
+    const mId = sanitizeId(n.modelId, 'model');
+    const pId = sanitizeId(n.partId, 'part');
+    if (!validModelIds.has(mId) || !validPartIds.has(pId)) continue;
+    const id = sanitizeId(n.id, 'qcn');
+    const path = `${wsPath}/notes/${id}`;
+    const rawCode = clampString(n.defectCode ?? '', 32).replace(/\D/g, '');
+    const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(n.inspectionDate)
+      ? n.inspectionDate
+      : new Date().toISOString().slice(0, 10);
+    const reasonStr = clampString(n.dispositionReason, 500);
+    const respSec = clampString(n.responsibleSection, 120);
+    if (reasonStr.length < 2 || respSec.length < 1) continue;
+
+    try {
+      await setDoc(doc(db, 'workspaces', wsId, 'notes', id), {
+        id,
+        workspaceOwnerId: wsId,
+        memberUids,
+        defectCode: rawCode,
+        inspectionDate: dateStr,
+        sectionName: clampString(n.sectionName ?? '', 120),
+        line: clampString(n.line ?? '', 80),
+        modelId: mId,
+        partId: pId,
+        stage: n.stage === 'After' ? 'After' : 'Before',
+        disposition: n.disposition === 'Rework' ? 'Rework' : 'Rejected',
+        affectedQty: Math.max(1, Math.min(1000000, Math.floor(Number(n.affectedQty) || 1))),
+        dispositionReason: reasonStr,
+        responsibleSection: respSec,
+        createdBy: wsId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  }
+
+  for (const snap of seed.snapshots) {
+    const id = sanitizeId(snap.id, 'snap');
+    const path = `${wsPath}/snapshots/${id}`;
+    try {
+      await setDoc(doc(db, 'workspaces', wsId, 'snapshots', id), {
+        id,
+        workspaceOwnerId: wsId,
+        memberUids,
+        title: clampString(snap.title, 160) || 'QC Summary',
+        generatedAt: clampString(snap.generatedAt, 64) || new Date().toISOString(),
+        filter: {
+          datePreset: snap.filter?.datePreset ?? 'all',
+          startDate: clampString(snap.filter?.startDate ?? '', 20),
+          endDate: clampString(snap.filter?.endDate ?? '', 20),
+          line: clampString(snap.filter?.line ?? 'ALL', 80) || 'ALL',
+          modelId: clampString(snap.filter?.modelId ?? 'ALL', 128) || 'ALL',
+          partId: clampString(snap.filter?.partId ?? 'ALL', 128) || 'ALL',
+          stage: snap.filter?.stage ?? 'ALL',
+          disposition: snap.filter?.disposition ?? 'ALL',
+          responsibleSection: clampString(snap.filter?.responsibleSection ?? 'ALL', 120) || 'ALL',
+        },
+        totalNotes: Math.max(0, Math.floor(snap.totalNotes || 0)),
+        totalUnits: Math.max(0, Math.floor(snap.totalUnits || 0)),
+        rejectedUnits: Math.max(0, Math.floor(snap.rejectedUnits || 0)),
+        reworkUnits: Math.max(0, Math.floor(snap.reworkUnits || 0)),
+        reportText: clampString(snap.reportText, 20000),
+        createdBy: wsId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  }
+
+  return {
+    workspaceId: wsId,
+    ownerId: wsId,
+    name: 'Defect Note Database',
+    activeSection: clampString(seed.activeSection, 120),
+    nextSerial: safeNextSerial,
+    memberUids,
+    security: {
+      ...seed.security,
+      editDeletePin: safePin,
+      settingsPassword: safePass,
+      validationPassword: safePass,
+      sectionPassword: safePass,
+    },
+  };
+}
+
+export async function verifyWorkspaceMembership(
+  workspaceId: string,
+  currentUid: string
+): Promise<CloudWorkspaceDoc | null> {
+  const wsId = sanitizeId(workspaceId, 'ws');
+  const wsPath = `workspaces/${wsId}`;
+  try {
+    const snap = await getDoc(doc(db, 'workspaces', wsId));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    const members = Array.isArray(data.memberUids) ? data.memberUids.map(String) : [];
+    const ownerId = String(data.ownerId || wsId);
+    if (ownerId !== currentUid && !members.includes(currentUid)) {
+      return null;
+    }
+    return {
+      workspaceId: wsId,
+      ownerId,
+      name: String(data.name || 'Defect Note Database'),
+      activeSection: String(data.activeSection || ''),
+      nextSerial: Number.isInteger(data.nextSerial) ? data.nextSerial : 1,
+      memberUids: normalizeMemberUids(members, ownerId),
+      security: {
+        lineEnabled: data.lineEnabled !== false,
+        pinEnabled: data.pinEnabled !== false,
+        editDeletePin: /^\d{4}$/.test(String(data.editDeletePin || ''))
+          ? String(data.editDeletePin)
+          : '1234',
+        validationLockEnabled: data.validationLockEnabled !== false,
+        settingsLockEnabled: data.settingsLockEnabled !== false,
+        settingsPassword: String(data.settingsPassword || '1234'),
+        validationPassword: String(data.settingsPassword || '1234'),
+        sectionLockEnabled: false,
+        sectionPassword: String(data.settingsPassword || '1234'),
+      },
+    };
+  } catch (error) {
+    const code = (error as { code?: string })?.code || '';
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    if (
+      isOfflineOrNetworkError(error) ||
+      code === 'permission-denied' ||
+      msg.includes('missing or insufficient permissions')
+    ) {
+      return null;
+    }
+    handleFirestoreError(error, OperationType.GET, wsPath);
+  }
+}
+
+export function subscribeToWorkspaceBundle(
+  workspaceId: string,
+  currentUid: string,
+  callbacks: WorkspaceCallbacks
+): Unsubscribe {
+  const wsId = sanitizeId(workspaceId, 'ws');
+  const unsubs: Unsubscribe[] = [];
+
+  const wsPath = `workspaces/${wsId}`;
+  unsubs.push(
+    onSnapshot(
+      doc(db, 'workspaces', wsId),
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data();
+        const ownerId = String(data.ownerId || wsId);
+        const members = Array.isArray(data.memberUids)
+          ? data.memberUids.map(String)
+          : [ownerId];
+        callbacks.onWorkspace({
+          workspaceId: wsId,
+          ownerId,
+          name: String(data.name || 'Defect Note Database'),
+          activeSection: String(data.activeSection || ''),
+          nextSerial: Number.isInteger(data.nextSerial) ? data.nextSerial : 1,
+          memberUids: normalizeMemberUids(members, ownerId),
+          security: {
+            lineEnabled: data.lineEnabled !== false,
+            pinEnabled: data.pinEnabled !== false,
+            editDeletePin: /^\d{4}$/.test(String(data.editDeletePin || ''))
+              ? String(data.editDeletePin)
+              : '1234',
+            validationLockEnabled: data.validationLockEnabled !== false,
+            settingsLockEnabled: data.settingsLockEnabled !== false,
+            settingsPassword: String(data.settingsPassword || '1234'),
+            validationPassword: String(data.settingsPassword || '1234'),
+            sectionLockEnabled: false,
+            sectionPassword: String(data.settingsPassword || '1234'),
+          },
+        });
+      },
+      (error) => {
+        if (isOfflineOrNetworkError(error)) return;
+        try {
+          handleFirestoreError(error, OperationType.GET, wsPath);
+        } catch (wrapped) {
+          callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    )
+  );
+
+  const modelsPath = `${wsPath}/models`;
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'models'), where('memberUids', 'array-contains', currentUid)),
+      (snap) => {
+        const list: ProductModel[] = snap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: String(x.id || d.id),
+            name: String(x.name || ''),
+            status: x.status === 'Discontinued' ? 'Discontinued' : 'Active',
+            updatedAt: toIsoString(x.updatedAt),
+          };
+        });
+        list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        callbacks.onModels(list);
+      },
+      (error) => {
+        if (isOfflineOrNetworkError(error)) return;
+        try {
+          handleFirestoreError(error, OperationType.LIST, modelsPath);
+        } catch (wrapped) {
+          callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    )
+  );
+
+  const partsPath = `${wsPath}/parts`;
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'parts'), where('memberUids', 'array-contains', currentUid)),
+      (snap) => {
+        const list: PartSpec[] = snap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: String(x.id || d.id),
+            name: String(x.name || ''),
+            compatibleModelIds: Array.isArray(x.compatibleModelIds)
+              ? x.compatibleModelIds.map(String)
+              : [],
+            allowedDispositions: ['Rejected', 'Rework'],
+            active: x.active !== false,
+            updatedAt: toIsoString(x.updatedAt),
+          };
+        });
+        list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        callbacks.onParts(list);
+      },
+      (error) => {
+        if (isOfflineOrNetworkError(error)) return;
+        try {
+          handleFirestoreError(error, OperationType.LIST, partsPath);
+        } catch (wrapped) {
+          callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    )
+  );
+
+  const sectionsPath = `${wsPath}/sections`;
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'sections'), where('memberUids', 'array-contains', currentUid)),
+      (snap) => {
+        const list: ResponsibleSectionSpec[] = snap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: String(x.id || d.id),
+            name: String(x.name || ''),
+            active: x.active !== false,
+            updatedAt: toIsoString(x.updatedAt),
+          };
+        });
+        list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        callbacks.onSections(list);
+      },
+      (error) => {
+        if (isOfflineOrNetworkError(error)) return;
+        try {
+          handleFirestoreError(error, OperationType.LIST, sectionsPath);
+        } catch (wrapped) {
+          callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    )
+  );
+
+  const linesPath = `${wsPath}/lines`;
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'lines'), where('memberUids', 'array-contains', currentUid)),
+      (snap) => {
+        const list: ProductionLineSpec[] = snap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: String(x.id || d.id),
+            name: String(x.name || ''),
+            active: x.active !== false,
+            updatedAt: toIsoString(x.updatedAt),
+          };
+        });
+        list.sort((a, b) => a.name.localeCompare(b.name));
+        callbacks.onLines(list);
+      },
+      (error) => {
+        if (isOfflineOrNetworkError(error)) return;
+        try {
+          handleFirestoreError(error, OperationType.LIST, linesPath);
+        } catch (wrapped) {
+          callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    )
+  );
+
+  const notesPath = `${wsPath}/notes`;
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'notes'), where('memberUids', 'array-contains', currentUid)),
+      (snap) => {
+        const list: DefectNote[] = snap.docs.map((d) => {
+          const x = d.data();
+          const code = typeof x.defectCode === 'string' && x.defectCode.trim() ? x.defectCode.trim() : undefined;
+          const secName = typeof x.sectionName === 'string' && x.sectionName.trim() ? x.sectionName.trim() : undefined;
+          const lineName = typeof x.line === 'string' && x.line.trim() ? x.line.trim() : undefined;
+          return {
+            id: String(x.id || d.id),
+            ...(code ? { defectCode: code } : {}),
+            createdAt: toIsoString(x.createdAt),
+            inspectionDate: String(x.inspectionDate || ''),
+            ...(secName ? { sectionName: secName } : {}),
+            ...(lineName ? { line: lineName } : {}),
+            modelId: String(x.modelId || ''),
+            partId: String(x.partId || ''),
+            stage: x.stage === 'After' ? 'After' : 'Before',
+            disposition: x.disposition === 'Rework' ? 'Rework' : 'Rejected',
+            affectedQty: Number(x.affectedQty) || 1,
+            dispositionReason: String(x.dispositionReason || ''),
+            responsibleSection: String(x.responsibleSection || ''),
+          };
+        });
+        list.sort(
+          (a, b) =>
+            b.inspectionDate.localeCompare(a.inspectionDate) ||
+            b.createdAt.localeCompare(a.createdAt)
+        );
+        callbacks.onNotes(list);
+      },
+      (error) => {
+        if (isOfflineOrNetworkError(error)) return;
+        try {
+          handleFirestoreError(error, OperationType.LIST, notesPath);
+        } catch (wrapped) {
+          callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    )
+  );
+
+  const snapshotsPath = `${wsPath}/snapshots`;
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'snapshots'), where('memberUids', 'array-contains', currentUid)),
+      (snap) => {
+        const list: SavedSummarySnapshot[] = snap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: String(x.id || d.id),
+            title: String(x.title || ''),
+            generatedAt: String(x.generatedAt || ''),
+            filter: x.filter,
+            totalNotes: Number(x.totalNotes) || 0,
+            totalUnits: Number(x.totalUnits) || 0,
+            rejectedUnits: Number(x.rejectedUnits) || 0,
+            reworkUnits: Number(x.reworkUnits) || 0,
+            reportText: String(x.reportText || ''),
+          };
+        });
+        list.sort((a, b) => b.generatedAt.localeCompare(a.generatedAt));
+        callbacks.onSnapshots(list);
+      },
+      (error) => {
+        if (isOfflineOrNetworkError(error)) return;
+        try {
+          handleFirestoreError(error, OperationType.LIST, snapshotsPath);
+        } catch (wrapped) {
+          callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    )
+  );
+
+  if (callbacks.onSectionAccounts) {
+    const accountsPath = `${wsPath}/sectionAccounts`;
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'workspaces', wsId, 'sectionAccounts'), where('memberUids', 'array-contains', currentUid)),
+        (snap) => {
+          const list: SectionAccountSpec[] = snap.docs.map((d) => {
+            const x = d.data();
+            return {
+              id: String(x.id || d.id),
+              username: String(x.username || ''),
+              email: String(x.email || ''),
+              sectionName: String(x.sectionName || ''),
+              active: x.active !== false,
+              updatedAt: toIsoString(x.updatedAt),
+            };
+          });
+          list.sort((a, b) => a.sectionName.localeCompare(b.sectionName) || a.username.localeCompare(b.username));
+          callbacks.onSectionAccounts?.(list);
+        },
+        (error) => {
+          if (isOfflineOrNetworkError(error)) return;
+          try {
+            handleFirestoreError(error, OperationType.LIST, accountsPath);
+          } catch (wrapped) {
+            callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+          }
+        }
+      )
+    );
+  }
+
+  return () => {
+    for (const u of unsubs) {
+      u();
+    }
+  };
+}
+
+export async function saveModelToCloud(
+  ws: CloudWorkspaceDoc,
+  currentUid: string,
+  model: ProductModel
+): Promise<void> {
+  const id = sanitizeId(model.id, 'model');
+  const path = `workspaces/${ws.workspaceId}/models/${id}`;
+  const ref = doc(db, 'workspaces', ws.workspaceId, 'models', id);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        name: clampString(model.name, 120) || 'Unnamed Model',
+        status: model.status === 'Discontinued' ? 'Discontinued' : 'Active',
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        id,
+        workspaceOwnerId: ws.ownerId,
+        memberUids: normalizeMemberUids(ws.memberUids, ws.ownerId),
+        name: clampString(model.name, 120) || 'Unnamed Model',
+        status: model.status === 'Discontinued' ? 'Discontinued' : 'Active',
+        createdBy: sanitizeId(currentUid, 'uid'),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function savePartToCloud(
+  ws: CloudWorkspaceDoc,
+  currentUid: string,
+  part: PartSpec
+): Promise<void> {
+  const id = sanitizeId(part.id, 'part');
+  const path = `workspaces/${ws.workspaceId}/parts/${id}`;
+  const ref = doc(db, 'workspaces', ws.workspaceId, 'parts', id);
+  const compat = (part.compatibleModelIds || [])
+    .map((mid) => sanitizeId(mid, 'model'))
+    .slice(0, 200);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        name: clampString(part.name, 120) || 'Unnamed Part',
+        compatibleModelIds: compat,
+        allowedDispositions: ['Rejected', 'Rework'],
+        active: part.active !== false,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        id,
+        workspaceOwnerId: ws.ownerId,
+        memberUids: normalizeMemberUids(ws.memberUids, ws.ownerId),
+        name: clampString(part.name, 120) || 'Unnamed Part',
+        compatibleModelIds: compat,
+        allowedDispositions: ['Rejected', 'Rework'],
+        active: part.active !== false,
+        createdBy: sanitizeId(currentUid, 'uid'),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveSectionToCloud(
+  ws: CloudWorkspaceDoc,
+  currentUid: string,
+  section: ResponsibleSectionSpec
+): Promise<void> {
+  const id = sanitizeId(section.id, 'sec');
+  const path = `workspaces/${ws.workspaceId}/sections/${id}`;
+  const ref = doc(db, 'workspaces', ws.workspaceId, 'sections', id);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        name: clampString(section.name, 120) || 'Section',
+        active: section.active !== false,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        id,
+        workspaceOwnerId: ws.ownerId,
+        memberUids: normalizeMemberUids(ws.memberUids, ws.ownerId),
+        name: clampString(section.name, 120) || 'Section',
+        active: section.active !== false,
+        createdBy: sanitizeId(currentUid, 'uid'),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveLineToCloud(
+  ws: CloudWorkspaceDoc,
+  currentUid: string,
+  line: ProductionLineSpec
+): Promise<void> {
+  const id = sanitizeId(line.id, 'line');
+  const path = `workspaces/${ws.workspaceId}/lines/${id}`;
+  const ref = doc(db, 'workspaces', ws.workspaceId, 'lines', id);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        name: clampString(line.name, 80) || 'AC Line',
+        active: line.active !== false,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        id,
+        workspaceOwnerId: ws.ownerId,
+        memberUids: normalizeMemberUids(ws.memberUids, ws.ownerId),
+        name: clampString(line.name, 80) || 'AC Line',
+        active: line.active !== false,
+        createdBy: sanitizeId(currentUid, 'uid'),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteLineFromCloud(
+  ws: CloudWorkspaceDoc,
+  lineId: string
+): Promise<void> {
+  const id = sanitizeId(lineId, 'line');
+  const path = `workspaces/${ws.workspaceId}/lines/${id}`;
+  try {
+    await deleteDoc(doc(db, 'workspaces', ws.workspaceId, 'lines', id));
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function addDefectNoteToCloud(
+  ws: CloudWorkspaceDoc,
+  currentUid: string,
+  note: DefectNote,
+  nextSerialAfter?: number
+): Promise<void> {
+  const id = sanitizeId(note.id, 'qcn');
+  const path = `workspaces/${ws.workspaceId}/notes/${id}`;
+  const ref = doc(db, 'workspaces', ws.workspaceId, 'notes', id);
+  const rawCode = clampString(note.defectCode ?? '', 32).replace(/\D/g, '');
+  const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(note.inspectionDate)
+    ? note.inspectionDate
+    : new Date().toISOString().slice(0, 10);
+
+  try {
+    await setDoc(ref, {
+      id,
+      workspaceOwnerId: ws.ownerId,
+      memberUids: normalizeMemberUids(ws.memberUids, ws.ownerId),
+      defectCode: rawCode,
+      inspectionDate: dateStr,
+      sectionName: clampString(note.sectionName ?? '', 120),
+      line: clampString(note.line ?? '', 80),
+      modelId: sanitizeId(note.modelId, 'model'),
+      partId: sanitizeId(note.partId, 'part'),
+      stage: note.stage === 'After' ? 'After' : 'Before',
+      disposition: note.disposition === 'Rework' ? 'Rework' : 'Rejected',
+      affectedQty: Math.max(1, Math.min(1000000, Math.floor(Number(note.affectedQty) || 1))),
+      dispositionReason: clampString(note.dispositionReason, 500),
+      responsibleSection: clampString(note.responsibleSection, 120),
+      createdBy: sanitizeId(currentUid, 'uid'),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    if (nextSerialAfter && Number.isInteger(nextSerialAfter)) {
+      await updateDoc(doc(db, 'workspaces', ws.workspaceId), {
+        nextSerial: Math.max(ws.nextSerial, Math.min(99999999, nextSerialAfter)),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateDefectNoteInCloud(
+  ws: CloudWorkspaceDoc,
+  noteId: string,
+  merged: DefectNote
+): Promise<void> {
+  const id = sanitizeId(noteId, 'qcn');
+  const path = `workspaces/${ws.workspaceId}/notes/${id}`;
+  const ref = doc(db, 'workspaces', ws.workspaceId, 'notes', id);
+  const rawCode = clampString(merged.defectCode ?? '', 32).replace(/\D/g, '');
+  const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(merged.inspectionDate)
+    ? merged.inspectionDate
+    : new Date().toISOString().slice(0, 10);
+
+  try {
+    await updateDoc(ref, {
+      defectCode: rawCode,
+      inspectionDate: dateStr,
+      sectionName: clampString(merged.sectionName ?? '', 120),
+      line: clampString(merged.line ?? '', 80),
+      modelId: sanitizeId(merged.modelId, 'model'),
+      partId: sanitizeId(merged.partId, 'part'),
+      stage: merged.stage === 'After' ? 'After' : 'Before',
+      disposition: merged.disposition === 'Rework' ? 'Rework' : 'Rejected',
+      affectedQty: Math.max(1, Math.min(1000000, Math.floor(Number(merged.affectedQty) || 1))),
+      dispositionReason: clampString(merged.dispositionReason, 500),
+      responsibleSection: clampString(merged.responsibleSection, 120),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteDefectNoteFromCloud(
+  ws: CloudWorkspaceDoc,
+  noteId: string
+): Promise<void> {
+  const id = sanitizeId(noteId, 'qcn');
+  const path = `workspaces/${ws.workspaceId}/notes/${id}`;
+  try {
+    await deleteDoc(doc(db, 'workspaces', ws.workspaceId, 'notes', id));
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteDefectNotesBatchFromCloud(
+  ws: CloudWorkspaceDoc,
+  noteIds: string[]
+): Promise<void> {
+  const path = `workspaces/${ws.workspaceId}/notes`;
+  try {
+    for (let i = 0; i < noteIds.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const rawId of noteIds.slice(i, i + 400)) {
+        const id = sanitizeId(rawId, 'qcn');
+        batch.delete(doc(db, 'workspaces', ws.workspaceId, 'notes', id));
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveSnapshotToCloud(
+  ws: CloudWorkspaceDoc,
+  currentUid: string,
+  snap: SavedSummarySnapshot
+): Promise<void> {
+  const id = sanitizeId(snap.id, 'snap');
+  const path = `workspaces/${ws.workspaceId}/snapshots/${id}`;
+  try {
+    await setDoc(doc(db, 'workspaces', ws.workspaceId, 'snapshots', id), {
+      id,
+      workspaceOwnerId: ws.ownerId,
+      memberUids: normalizeMemberUids(ws.memberUids, ws.ownerId),
+      title: clampString(snap.title, 160) || 'QC Summary',
+      generatedAt: clampString(snap.generatedAt, 64) || new Date().toISOString(),
+      filter: {
+        datePreset: snap.filter?.datePreset ?? 'all',
+        startDate: clampString(snap.filter?.startDate ?? '', 20),
+        endDate: clampString(snap.filter?.endDate ?? '', 20),
+        line: clampString(snap.filter?.line ?? 'ALL', 80) || 'ALL',
+        modelId: clampString(snap.filter?.modelId ?? 'ALL', 128) || 'ALL',
+        partId: clampString(snap.filter?.partId ?? 'ALL', 128) || 'ALL',
+        stage: snap.filter?.stage ?? 'ALL',
+        disposition: snap.filter?.disposition ?? 'ALL',
+        responsibleSection: clampString(snap.filter?.responsibleSection ?? 'ALL', 120) || 'ALL',
+      },
+      totalNotes: Math.max(0, Math.floor(snap.totalNotes || 0)),
+      totalUnits: Math.max(0, Math.floor(snap.totalUnits || 0)),
+      rejectedUnits: Math.max(0, Math.floor(snap.rejectedUnits || 0)),
+      reworkUnits: Math.max(0, Math.floor(snap.reworkUnits || 0)),
+      reportText: clampString(snap.reportText, 20000),
+      createdBy: sanitizeId(currentUid, 'uid'),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function deleteSnapshotFromCloud(
+  ws: CloudWorkspaceDoc,
+  snapshotId: string
+): Promise<void> {
+  const id = sanitizeId(snapshotId, 'snap');
+  const path = `workspaces/${ws.workspaceId}/snapshots/${id}`;
+  try {
+    await deleteDoc(doc(db, 'workspaces', ws.workspaceId, 'snapshots', id));
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function updateWorkspaceSectionInCloud(
+  ws: CloudWorkspaceDoc,
+  activeSection: string
+): Promise<void> {
+  const path = `workspaces/${ws.workspaceId}`;
+  try {
+    await updateDoc(doc(db, 'workspaces', ws.workspaceId), {
+      name: clampString(ws.name, 120) || 'Defect Note Database',
+      activeSection: clampString(activeSection, 120),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateWorkspaceSecurityInCloud(
+  ws: CloudWorkspaceDoc,
+  security: SecuritySettings
+): Promise<void> {
+  const path = `workspaces/${ws.workspaceId}`;
+  const safePin = /^\d{4}$/.test(security.editDeletePin) ? security.editDeletePin : '1234';
+  const safePass =
+    security.settingsPassword.trim().length >= 4
+      ? security.settingsPassword.trim().slice(0, 64)
+      : '1234';
+  try {
+    await updateDoc(doc(db, 'workspaces', ws.workspaceId), {
+      lineEnabled: security.lineEnabled !== false,
+      pinEnabled: security.pinEnabled !== false,
+      editDeletePin: safePin,
+      validationLockEnabled: security.validationLockEnabled !== false,
+      settingsLockEnabled: security.settingsLockEnabled !== false,
+      settingsPassword: safePass,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateWorkspaceMembersInCloud(
+  ws: CloudWorkspaceDoc,
+  currentUid: string,
+  nextMemberUids: string[]
+): Promise<void> {
+  const cleaned = normalizeMemberUids(nextMemberUids, ws.ownerId);
+  const wsPath = `workspaces/${ws.workspaceId}`;
+  try {
+    await updateDoc(doc(db, 'workspaces', ws.workspaceId), {
+      memberUids: cleaned,
+      updatedAt: serverTimestamp(),
+    });
+    const subcollections = [
+      'sectionAccounts',
+      'models',
+      'parts',
+      'sections',
+      'lines',
+      'notes',
+      'snapshots',
+    ] as const;
+    for (const sub of subcollections) {
+      const snap = await getDocs(
+        query(
+          collection(db, 'workspaces', ws.workspaceId, sub),
+          where('memberUids', 'array-contains', currentUid)
+        )
+      );
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const batch = writeBatch(db);
+        for (const d of snap.docs.slice(i, i + 400)) {
+          batch.update(d.ref, {
+            memberUids: cleaned,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      }
+    }
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.UPDATE, wsPath);
+  }
+}
+
+export async function getUserWorkspaceLink(uid: string): Promise<UserWorkspaceLink | null> {
+  const cleanUid = sanitizeId(uid, 'uid');
+  const path = `userWorkspaces/${cleanUid}`;
+  try {
+    const snap = await getDoc(doc(db, 'userWorkspaces', cleanUid));
+    if (!snap.exists()) return null;
+    const x = snap.data();
+    return {
+      uid: String(x.uid || cleanUid),
+      workspaceId: String(x.workspaceId || ''),
+      username: String(x.username || ''),
+      sectionName: String(x.sectionName || ''),
+      role: x.role === 'section' ? 'section' : 'owner',
+    };
+  } catch (error) {
+    if (isOfflineOrNetworkError(error)) return null;
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function upsertOwnerWorkspaceLink(
+  wsId: string,
+  uid: string,
+  username: string
+): Promise<void> {
+  const cleanUid = sanitizeId(uid, 'uid');
+  const cleanWsId = sanitizeId(wsId, 'ws');
+  const path = `userWorkspaces/${cleanUid}`;
+  try {
+    const ref = doc(db, 'userWorkspaces', cleanUid);
+    const existing = await getDoc(ref);
+    const cleanUser = clampString(username, 80) || 'office-admin';
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        username: cleanUser,
+        sectionName: clampString(existing.data()?.sectionName ?? '', 120),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        uid: cleanUid,
+        workspaceId: cleanWsId,
+        username: cleanUser,
+        sectionName: '',
+        role: 'owner',
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function createSectionAccountInCloud(
+  ws: CloudWorkspaceDoc,
+  ownerUid: string,
+  payload: { uid: string; username: string; email: string; sectionName: string }
+): Promise<void> {
+  const cleanMemberUid = sanitizeId(payload.uid, 'uid');
+  const nextMembers = normalizeMemberUids([...ws.memberUids, cleanMemberUid], ws.ownerId);
+  await updateWorkspaceMembersInCloud(ws, ownerUid, nextMembers);
+
+  const accountPath = `workspaces/${ws.workspaceId}/sectionAccounts/${cleanMemberUid}`;
+  const cleanUsername = clampString(payload.username, 80) || 'section-user';
+  const cleanSection = clampString(payload.sectionName, 120) || 'General';
+  const cleanEmail = clampString(payload.email, 160);
+
+  try {
+    await setDoc(doc(db, 'workspaces', ws.workspaceId, 'sectionAccounts', cleanMemberUid), {
+      id: cleanMemberUid,
+      workspaceOwnerId: ws.ownerId,
+      memberUids: nextMembers,
+      username: cleanUsername,
+      email: cleanEmail,
+      sectionName: cleanSection,
+      active: true,
+      createdBy: sanitizeId(ownerUid, 'uid'),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.CREATE, accountPath);
+  }
+
+  const linkPath = `userWorkspaces/${cleanMemberUid}`;
+  try {
+    await setDoc(doc(db, 'userWorkspaces', cleanMemberUid), {
+      uid: cleanMemberUid,
+      workspaceId: ws.workspaceId,
+      username: cleanUsername,
+      sectionName: cleanSection,
+      role: 'section',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.WRITE, linkPath);
+  }
+}
+
+export async function toggleSectionAccountActiveInCloud(
+  ws: CloudWorkspaceDoc,
+  ownerUid: string,
+  accountId: string,
+  active: boolean
+): Promise<void> {
+  const cleanId = sanitizeId(accountId, 'uid');
+  const accountPath = `workspaces/${ws.workspaceId}/sectionAccounts/${cleanId}`;
+  try {
+    if (active) {
+      const nextMembers = normalizeMemberUids([...ws.memberUids, cleanId], ws.ownerId);
+      await updateWorkspaceMembersInCloud(ws, ownerUid, nextMembers);
+      await updateDoc(doc(db, 'workspaces', ws.workspaceId, 'sectionAccounts', cleanId), {
+        active: true,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(doc(db, 'workspaces', ws.workspaceId, 'sectionAccounts', cleanId), {
+        active: false,
+        updatedAt: serverTimestamp(),
+      });
+      const nextMembers = ws.memberUids.filter((m) => m !== cleanId);
+      await updateWorkspaceMembersInCloud(ws, ownerUid, nextMembers);
+    }
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.UPDATE, accountPath);
+  }
+}
+
+export async function deleteSectionAccountFromCloud(
+  ws: CloudWorkspaceDoc,
+  ownerUid: string,
+  accountId: string
+): Promise<void> {
+  const cleanId = sanitizeId(accountId, 'uid');
+  const accountPath = `workspaces/${ws.workspaceId}/sectionAccounts/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'workspaces', ws.workspaceId, 'sectionAccounts', cleanId));
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.DELETE, accountPath);
+  }
+
+  const linkPath = `userWorkspaces/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'userWorkspaces', cleanId));
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.DELETE, linkPath);
+  }
+
+  const nextMembers = ws.memberUids.filter((m) => m !== cleanId);
+  await updateWorkspaceMembersInCloud(ws, ownerUid, nextMembers);
+}
