@@ -46,10 +46,10 @@ import { CloudUserInfo, SettingsView } from './components/SettingsView';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { GitHubView } from './components/GitHubView';
 import { useIsAIStudio } from './hooks/useIsAIStudio';
+import { sectionsOverlap } from './utils/validation';
 import {
   FIREBASE_AUTH_CONSOLE_URL,
   auth,
-  createOfficeAccountWithUsernamePassword,
   formatUsernameDisplay,
   onAuthStateChanged,
   provisionSectionAuthAccount,
@@ -78,6 +78,7 @@ import {
   subscribeToWorkspaceBundle,
   toggleSectionAccountActiveInCloud,
   updateDefectNoteInCloud,
+  updateSectionAccountsLineEnabledInCloud,
   updateWorkspaceMembersInCloud,
   updateWorkspaceSectionInCloud,
   updateWorkspaceSecurityInCloud,
@@ -260,7 +261,6 @@ export function App() {
   const [cloudConnecting, setCloudConnecting] = useState(false);
   const [cloudFatalError, setCloudFatalError] = useState<Error | null>(null);
   const [showCloudModal, setShowCloudModal] = useState(false);
-  const [modalAuthMode, setModalAuthMode] = useState<'signin' | 'create-office'>('signin');
   const [modalUsername, setModalUsername] = useState('');
   const [modalPassword, setModalPassword] = useState('');
   const [modalShowPass, setModalShowPass] = useState(false);
@@ -509,36 +509,11 @@ export function App() {
     }
   };
 
-  const handleCreateOfficeAccount = async (
-    username: string,
-    password: string
-  ): Promise<string | null> => {
-    setCloudConnecting(true);
-    setModalAuthError(null);
-    try {
-      const user = await createOfficeAccountWithUsernamePassword(username, password);
-      setShowCloudModal(false);
-      setModalUsername('');
-      setModalPassword('');
-      notify(
-        'Main Office Account Created',
-        `Signed in as ${formatUsernameDisplay(user.email || username)}.`,
-        'success'
-      );
-      return null;
-    } catch (err) {
-      const msg = mapFirebaseAuthError(err);
-      setModalAuthError(msg);
-      return msg;
-    } finally {
-      setCloudConnecting(false);
-    }
-  };
-
   const handleCreateSectionAccount = async (
     username: string,
     password: string,
-    sectionName: string
+    sectionName: string,
+    lineEnabled = true
   ): Promise<string | null> => {
     if (!cloudUser || !cloudWorkspace || cloudWorkspace.ownerId !== cloudUser.uid) {
       return 'Only Main Office Admin can create section logins.';
@@ -549,6 +524,7 @@ export function App() {
       await createSectionAccountInCloud(cloudWorkspace, cloudUser.uid, {
         ...cred,
         sectionName: sectionName.trim(),
+        lineEnabled,
       });
       notify(
         'Section Login Created',
@@ -563,6 +539,34 @@ export function App() {
         return 'Permission error while creating section login.';
       }
       return mapFirebaseAuthError(err);
+    } finally {
+      setCloudConnecting(false);
+    }
+  };
+
+  const handleUpdateSectionAccountsLineEnabled = async (
+    accountIds: string[],
+    lineEnabled: boolean
+  ): Promise<void> => {
+    if (!cloudUser || !cloudWorkspace || cloudWorkspace.ownerId !== cloudUser.uid) {
+      notify('Owner Required', 'Only Main Office Admin can update section line settings.', 'error');
+      return;
+    }
+    setCloudConnecting(true);
+    try {
+      await updateSectionAccountsLineEnabledInCloud(cloudWorkspace, accountIds, lineEnabled);
+      notify(
+        lineEnabled ? 'Section Line Enabled' : 'Section Line Disabled',
+        lineEnabled
+          ? 'Line field is enabled for the selected section login.'
+          : 'Line field is disabled for the selected section login.',
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('{') && msg.includes('"operationType"')) {
+        setCloudFatalError(err instanceof Error ? err : new Error(msg));
+      }
     } finally {
       setCloudConnecting(false);
     }
@@ -860,15 +864,20 @@ export function App() {
       return [model, ...prev];
     });
     const partsToSync: PartSpec[] = [];
-    // Automatically link every Part with the newly added/updated Model
+    // Automatically link Parts whose section scope overlaps with this Model
     setParts((prev) =>
       prev.map((p) => {
-        if (p.compatibleModelIds.includes(model.id)) {
+        const shouldLink = sectionsOverlap(model.sectionNames, p.sectionNames);
+        const alreadyLinked = p.compatibleModelIds.includes(model.id);
+        if (shouldLink === alreadyLinked) {
           return p;
         }
+        const nextCompat = shouldLink
+          ? [...p.compatibleModelIds, model.id]
+          : p.compatibleModelIds.filter((id) => id !== model.id);
         const updated: PartSpec = {
           ...p,
-          compatibleModelIds: [...p.compatibleModelIds, model.id],
+          compatibleModelIds: nextCompat,
           allowedDispositions: ['Rejected', 'Rework'],
           updatedAt: new Date().toISOString(),
         };
@@ -887,9 +896,12 @@ export function App() {
   };
 
   const handleSavePart = (part: PartSpec) => {
+    const matchingModelIds = models
+      .filter((m) => sectionsOverlap(m.sectionNames, part.sectionNames))
+      .map((m) => m.id);
     const linkedPart: PartSpec = {
       ...part,
-      compatibleModelIds: models.map((m) => m.id),
+      compatibleModelIds: matchingModelIds,
       allowedDispositions: ['Rejected', 'Rework'],
     };
     setParts((prev) => {
@@ -992,20 +1004,51 @@ export function App() {
     notify('Defaults Restored', 'Local workspace reset to AC Line & DC Line.', 'success');
   };
 
+  const isSectionUser = userWorkspaceLink?.role === 'section';
+
+  const activeSectionAccount = useMemo(() => {
+    if (!isSectionUser) return null;
+    return (
+      sectionAccounts.find((a) => a.id === cloudUser?.uid) ||
+      sectionAccounts.find(
+        (a) =>
+          a.sectionName.trim().toLowerCase() ===
+          userWorkspaceLink.sectionName.trim().toLowerCase()
+      ) ||
+      null
+    );
+  }, [isSectionUser, sectionAccounts, cloudUser, userWorkspaceLink]);
+
+  const effectiveSecurity = useMemo<SecuritySettings>(() => {
+    if (isSectionUser && activeSectionAccount) {
+      return {
+        ...security,
+        lineEnabled: activeSectionAccount.lineEnabled ?? security.lineEnabled,
+      };
+    }
+    return security;
+  }, [security, isSectionUser, activeSectionAccount]);
+
+  const visibleNotesForUser = useMemo(() => {
+    if (!isSectionUser || !activeSection.trim()) return notes;
+    const target = activeSection.trim().toLowerCase();
+    return notes.filter((n) => (n.sectionName?.trim() || '').toLowerCase() === target);
+  }, [notes, isSectionUser, activeSection]);
+
   const totalRejectedQty = useMemo(
     () =>
-      notes
+      visibleNotesForUser
         .filter((n) => n.disposition === 'Rejected')
         .reduce((s, n) => s + n.affectedQty, 0),
-    [notes]
+    [visibleNotesForUser]
   );
 
   const totalReworkQty = useMemo(
     () =>
-      notes
+      visibleNotesForUser
         .filter((n) => n.disposition === 'Rework')
         .reduce((s, n) => s + n.affectedQty, 0),
-    [notes]
+    [visibleNotesForUser]
   );
 
   useEffect(() => {
@@ -1344,10 +1387,12 @@ export function App() {
                 parts={parts}
                 sections={sections}
                 lines={lines}
-                notes={notes}
+                notes={visibleNotesForUser}
                 nextDefectCode={formatDefectCode(nextSerial)}
                 activeSection={activeSection}
-                security={security}
+                isSectionLocked={isSectionUser}
+                sectionAccounts={sectionAccounts}
+                security={effectiveSecurity}
                 onAddNote={handleAddNote}
                 onUpdateNote={handleUpdateNote}
                 onDeleteNote={handleDeleteNote}
@@ -1362,8 +1407,10 @@ export function App() {
                 parts={parts}
                 sections={sections}
                 lines={lines}
-                notes={notes}
+                notes={visibleNotesForUser}
                 activeSection={activeSection}
+                isSectionLocked={isSectionUser}
+                sectionAccounts={sectionAccounts}
                 savedSnapshots={snapshots}
                 onSaveSnapshot={handleSaveSnapshot}
                 onDeleteSnapshot={handleDeleteSnapshot}
@@ -1377,8 +1424,11 @@ export function App() {
                 parts={parts}
                 sections={sections}
                 lines={lines}
-                lineEnabled={security.lineEnabled}
-                notes={notes}
+                lineEnabled={effectiveSecurity.lineEnabled}
+                notes={visibleNotesForUser}
+                activeSection={activeSection}
+                sectionAccounts={sectionAccounts}
+                userRole={userWorkspaceLink?.role}
                 validationLockEnabled={security.validationLockEnabled}
                 validationPassword={security.settingsPassword}
                 isUnlocked={validationUnlocked}
@@ -1396,6 +1446,8 @@ export function App() {
                 activeSection={activeSection}
                 sections={sections}
                 lines={lines}
+                models={models}
+                parts={parts}
                 isSettingsUnlocked={settingsUnlocked}
                 onUnlockSettings={() => setSettingsUnlocked(true)}
                 onLockSettings={() => setSettingsUnlocked(false)}
@@ -1411,9 +1463,9 @@ export function App() {
                 cloudConnecting={cloudConnecting}
                 onCloudSignIn={handleCloudSignIn}
                 onUsernameSignIn={handleUsernameSignIn}
-                onCreateOfficeAccount={handleCreateOfficeAccount}
                 onCreateSectionAccount={handleCreateSectionAccount}
                 onToggleSectionAccount={handleToggleSectionAccount}
+                onUpdateSectionAccountsLineEnabled={handleUpdateSectionAccountsLineEnabled}
                 onDeleteSectionAccount={handleDeleteSectionAccount}
                 onCloudSignOut={handleCloudSignOut}
                 onConnectWorkspace={handleConnectWorkspace}
@@ -1656,37 +1708,6 @@ export function App() {
 
             {!cloudUser ? (
               <div className="space-y-4">
-                <div className="grid grid-cols-2 gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setModalAuthMode('signin');
-                      setModalAuthError(null);
-                    }}
-                    className={`min-h-[38px] rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                      modalAuthMode === 'signin'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Section / Office Login
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setModalAuthMode('create-office');
-                      setModalAuthError(null);
-                    }}
-                    className={`min-h-[38px] rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                      modalAuthMode === 'create-office'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Create Office Account
-                  </button>
-                </div>
-
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
@@ -1699,11 +1720,7 @@ export function App() {
                       setModalAuthError('Password must be at least 6 characters.');
                       return;
                     }
-                    if (modalAuthMode === 'signin') {
-                      await handleUsernameSignIn(modalUsername, modalPassword);
-                    } else {
-                      await handleCreateOfficeAccount(modalUsername, modalPassword);
-                    }
+                    await handleUsernameSignIn(modalUsername, modalPassword);
                   }}
                   className="space-y-3"
                 >
@@ -1729,9 +1746,7 @@ export function App() {
                       htmlFor="modal-auth-username"
                       className="block text-xs font-semibold text-slate-700"
                     >
-                      {modalAuthMode === 'signin'
-                        ? 'Section or Office Username'
-                        : 'New Main Office Username'}
+                      Section Username
                     </label>
                     <input
                       id="modal-auth-username"
@@ -1742,11 +1757,7 @@ export function App() {
                         setModalAuthError(null);
                         setModalUsername(e.target.value);
                       }}
-                      placeholder={
-                        modalAuthMode === 'signin'
-                          ? 'e.g. winding, assembly, office'
-                          : 'e.g. office or admin'
-                      }
+                      placeholder="e.g. winding, assembly, tqc"
                       className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                     />
                   </div>
@@ -1775,15 +1786,13 @@ export function App() {
                     <input
                       id="modal-auth-password"
                       type={modalShowPass ? 'text' : 'password'}
-                      autoComplete={
-                        modalAuthMode === 'signin' ? 'current-password' : 'new-password'
-                      }
+                      autoComplete="current-password"
                       value={modalPassword}
                       onChange={(e) => {
                         setModalAuthError(null);
                         setModalPassword(e.target.value);
                       }}
-                      placeholder="Minimum 6 characters"
+                      placeholder="Enter password"
                       className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                     />
                   </div>
@@ -1794,13 +1803,7 @@ export function App() {
                     className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
                   >
                     <LogIn className="h-4 w-4" />
-                    <span>
-                      {cloudConnecting
-                        ? 'Connecting...'
-                        : modalAuthMode === 'signin'
-                          ? 'Sign In'
-                          : 'Create Main Office Account'}
-                    </span>
+                    <span>{cloudConnecting ? 'Connecting...' : 'Sign In'}</span>
                   </button>
                 </form>
 

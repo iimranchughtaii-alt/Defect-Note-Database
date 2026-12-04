@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Eye,
@@ -23,7 +23,14 @@ import {
   ResponsibleSectionSpec,
   StageType,
 } from '../types/qc';
-import { auditSavedNote, validateDefectEntry } from '../utils/validation';
+import {
+  auditSavedNote,
+  matchesSectionScope,
+  normalizeSectionNames,
+  sectionsOverlap,
+  validateDefectEntry,
+} from '../utils/validation';
+import type { SectionAccountSpec } from '../services/qcCloudSync';
 
 interface ValidationCatalogViewProps {
   models: ProductModel[];
@@ -32,6 +39,9 @@ interface ValidationCatalogViewProps {
   lines: ProductionLineSpec[];
   lineEnabled?: boolean;
   notes: DefectNote[];
+  activeSection?: string;
+  sectionAccounts?: SectionAccountSpec[];
+  userRole?: 'owner' | 'section';
   validationLockEnabled: boolean;
   validationPassword: string;
   isUnlocked: boolean;
@@ -51,6 +61,9 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
   lines,
   lineEnabled = true,
   notes,
+  activeSection = '',
+  sectionAccounts = [],
+  userRole,
   validationLockEnabled,
   validationPassword,
   isUnlocked,
@@ -60,7 +73,18 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
   onSavePart,
   onSaveSection,
 }) => {
+  const isSectionUser = userRole === 'section' && Boolean(activeSection.trim());
+  const lockedSectionName = activeSection.trim();
   const [subTab, setSubTab] = useState<SubTab>('models');
+  const [catalogSectionFilter, setCatalogSectionFilter] = useState<string>(() =>
+    userRole === 'section' && activeSection.trim() ? activeSection.trim() : 'ALL'
+  );
+  useEffect(() => {
+    if (userRole === 'section' && activeSection.trim()) {
+      setCatalogSectionFilter(activeSection.trim());
+    }
+  }, [userRole, activeSection]);
+  const [customModalSection, setCustomModalSection] = useState('');
   const [unlockPasswordInput, setUnlockPasswordInput] = useState('');
   const [showUnlockPassword, setShowUnlockPassword] = useState(false);
   const [unlockError, setUnlockError] = useState<string | null>(null);
@@ -79,6 +103,14 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
   const [testDate, setTestDate] = useState<string>(
     new Date().toISOString().slice(0, 10)
   );
+  const [testEntrySection, setTestEntrySection] = useState<string>(() =>
+    userRole === 'section' && activeSection.trim() ? activeSection.trim() : ''
+  );
+  useEffect(() => {
+    if (userRole === 'section' && activeSection.trim()) {
+      setTestEntrySection(activeSection.trim());
+    }
+  }, [userRole, activeSection]);
   const [testLine, setTestLine] = useState<string>(lines[0]?.name ?? '');
   const [testModelId, setTestModelId] = useState<string>(models[0]?.id ?? '');
   const [testPartId, setTestPartId] = useState<string>(parts[0]?.id ?? '');
@@ -93,12 +125,121 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
     'Manual validation test reason'
   );
 
+  const availableSections = useMemo(() => {
+    const map = new Map<string, string>();
+    const add = (raw: string | undefined) => {
+      const clean = (raw ?? '').trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!map.has(key)) map.set(key, clean);
+    };
+    for (const acc of sectionAccounts) add(acc.sectionName);
+    add(activeSection);
+    for (const m of models) {
+      for (const s of m.sectionNames ?? []) add(s);
+    }
+    for (const p of parts) {
+      for (const s of p.sectionNames ?? []) add(s);
+    }
+    for (const sec of sections) {
+      for (const s of sec.sectionNames ?? []) add(s);
+    }
+    for (const ln of lines) {
+      for (const s of ln.sectionNames ?? []) add(s);
+    }
+    for (const n of notes) add(n.sectionName);
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  }, [sectionAccounts, activeSection, models, parts, sections, lines, notes]);
+
+  const scopedModels = useMemo(
+    () =>
+      isSectionUser
+        ? models.filter((m) => matchesSectionScope(m.sectionNames, lockedSectionName))
+        : models,
+    [isSectionUser, lockedSectionName, models]
+  );
+
+  const scopedParts = useMemo(
+    () =>
+      isSectionUser
+        ? parts.filter((p) => matchesSectionScope(p.sectionNames, lockedSectionName))
+        : parts,
+    [isSectionUser, lockedSectionName, parts]
+  );
+
+  const scopedSections = useMemo(
+    () =>
+      isSectionUser
+        ? sections.filter((s) => matchesSectionScope(s.sectionNames, lockedSectionName))
+        : sections,
+    [isSectionUser, lockedSectionName, sections]
+  );
+
+  const filteredModels = useMemo(() => {
+    if (isSectionUser) return scopedModels;
+    if (catalogSectionFilter === 'ALL') return models;
+    if (catalogSectionFilter === '__SHARED__') {
+      return models.filter((m) => normalizeSectionNames(m.sectionNames).length === 0);
+    }
+    const target = catalogSectionFilter.toLowerCase();
+    return models.filter((m) =>
+      normalizeSectionNames(m.sectionNames).some((s) => s.toLowerCase() === target)
+    );
+  }, [isSectionUser, scopedModels, models, catalogSectionFilter]);
+
+  const filteredParts = useMemo(() => {
+    if (isSectionUser) return scopedParts;
+    if (catalogSectionFilter === 'ALL') return parts;
+    if (catalogSectionFilter === '__SHARED__') {
+      return parts.filter((p) => normalizeSectionNames(p.sectionNames).length === 0);
+    }
+    const target = catalogSectionFilter.toLowerCase();
+    return parts.filter((p) =>
+      normalizeSectionNames(p.sectionNames).some((s) => s.toLowerCase() === target)
+    );
+  }, [isSectionUser, scopedParts, parts, catalogSectionFilter]);
+
+  const filteredSections = useMemo(() => {
+    if (isSectionUser) return scopedSections;
+    if (catalogSectionFilter === 'ALL') return sections;
+    if (catalogSectionFilter === '__SHARED__') {
+      return sections.filter((s) => normalizeSectionNames(s.sectionNames).length === 0);
+    }
+    const target = catalogSectionFilter.toLowerCase();
+    return sections.filter((s) =>
+      normalizeSectionNames(s.sectionNames).some((sec) => sec.toLowerCase() === target)
+    );
+  }, [isSectionUser, scopedSections, sections, catalogSectionFilter]);
+
+  const sharedModelsCount = useMemo(
+    () => models.filter((m) => normalizeSectionNames(m.sectionNames).length === 0).length,
+    [models]
+  );
+  const sharedPartsCount = useMemo(
+    () => parts.filter((p) => normalizeSectionNames(p.sectionNames).length === 0).length,
+    [parts]
+  );
+  const sharedSectionsCount = useMemo(
+    () => sections.filter((s) => normalizeSectionNames(s.sectionNames).length === 0).length,
+    [sections]
+  );
+
+  const effectiveTestLineEnabled = useMemo(() => {
+    const clean = testEntrySection.trim().toLowerCase();
+    if (!clean) return lineEnabled;
+    const matched = sectionAccounts.find(
+      (a) => a.sectionName.trim().toLowerCase() === clean
+    );
+    return matched?.lineEnabled ?? lineEnabled;
+  }, [testEntrySection, sectionAccounts, lineEnabled]);
+
   const testResult = useMemo(
     () =>
       validateDefectEntry(
         {
           inspectionDate: testDate,
-          ...(lineEnabled ? { line: testLine } : {}),
+          ...(testEntrySection.trim() ? { entrySection: testEntrySection.trim() } : {}),
+          ...(effectiveTestLineEnabled ? { line: testLine } : {}),
           modelId: testModelId,
           partId: testPartId,
           stage: testStage,
@@ -111,10 +252,11 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
         parts,
         sections,
         lines,
-        lineEnabled
+        effectiveTestLineEnabled
       ),
     [
       testDate,
+      testEntrySection,
       testLine,
       testModelId,
       testPartId,
@@ -127,32 +269,66 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
       parts,
       sections,
       lines,
-      lineEnabled,
+      effectiveTestLineEnabled,
     ]
   );
 
   const auditRows = useMemo(() => {
     const modelMap = new Map(models.map((m) => [m.id, m]));
     const partMap = new Map(parts.map((p) => [p.id, p]));
-    return notes.map((note) => ({
-      note,
-      model: modelMap.get(note.modelId),
-      part: partMap.get(note.partId),
-      result: auditSavedNote(note, models, parts, sections, lines, lineEnabled),
-    }));
-  }, [notes, models, parts, sections, lines, lineEnabled]);
+    const visibleAuditNotes = isSectionUser
+      ? notes.filter(
+          (n) => (n.sectionName ?? '').trim().toLowerCase() === lockedSectionName.toLowerCase()
+        )
+      : notes;
+    return visibleAuditNotes.map((note) => {
+      const noteSec = (note.sectionName ?? '').trim().toLowerCase();
+      const matchedAcc = noteSec
+        ? sectionAccounts.find((a) => a.sectionName.trim().toLowerCase() === noteSec)
+        : undefined;
+      const noteLineEnabled = matchedAcc?.lineEnabled ?? lineEnabled;
+      return {
+        note,
+        model: modelMap.get(note.modelId),
+        part: partMap.get(note.partId),
+        result: auditSavedNote(note, models, parts, sections, lines, noteLineEnabled),
+      };
+    });
+  }, [
+    notes,
+    models,
+    parts,
+    sections,
+    lines,
+    lineEnabled,
+    sectionAccounts,
+    isSectionUser,
+    lockedSectionName,
+  ]);
 
   const auditViolationCount = useMemo(
     () => auditRows.filter((r) => !r.result.isValid).length,
     [auditRows]
   );
 
+  const defaultNewSectionNames = (): string[] => {
+    if (catalogSectionFilter !== 'ALL' && catalogSectionFilter !== '__SHARED__') {
+      return [catalogSectionFilter];
+    }
+    if (userRole === 'section' && activeSection.trim()) {
+      return [activeSection.trim()];
+    }
+    return [];
+  };
+
   const openNewModel = () => {
     setModelFormError(null);
+    setCustomModalSection('');
     setEditingModel({
       id: `mdl-${Date.now().toString().slice(-5)}`,
       name: '',
       status: 'Active',
+      sectionNames: defaultNewSectionNames(),
       updatedAt: new Date().toISOString(),
     });
   };
@@ -166,17 +342,26 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
       setModelFormError('Model Name is required.');
       return;
     }
+    const cleanSections = normalizeSectionNames(editingModel.sectionNames);
     const duplicate = models.find(
-      (m) => m.name.toLowerCase() === name.toLowerCase() && m.id !== editingModel.id
+      (m) =>
+        m.name.toLowerCase() === name.toLowerCase() &&
+        m.id !== editingModel.id &&
+        sectionsOverlap(m.sectionNames, cleanSections)
     );
     if (duplicate) {
-      setModelFormError(`Model "${name}" already exists.`);
+      const scopeLabel =
+        normalizeSectionNames(duplicate.sectionNames).length > 0
+          ? normalizeSectionNames(duplicate.sectionNames).join(', ')
+          : 'All Sections';
+      setModelFormError(`Model "${name}" already exists in ${scopeLabel}.`);
       return;
     }
 
     onSaveModel({
       ...editingModel,
       name,
+      sectionNames: cleanSections,
       updatedAt: new Date().toISOString(),
     });
     setEditingModel(null);
@@ -184,11 +369,16 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
 
   const openNewPart = () => {
     setPartFormError(null);
+    setCustomModalSection('');
+    const preselectedSections = defaultNewSectionNames();
     setEditingPart({
       id: `prt-${Date.now().toString().slice(-5)}`,
       name: '',
-      compatibleModelIds: models.map((m) => m.id),
+      compatibleModelIds: models
+        .filter((m) => sectionsOverlap(m.sectionNames, preselectedSections))
+        .map((m) => m.id),
       allowedDispositions: ['Rejected', 'Rework'],
+      sectionNames: preselectedSections,
       active: true,
       updatedAt: new Date().toISOString(),
     });
@@ -203,18 +393,29 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
       setPartFormError('Part Name is required.');
       return;
     }
+    const cleanSections = normalizeSectionNames(editingPart.sectionNames);
     const duplicate = parts.find(
-      (p) => p.name.toLowerCase() === name.toLowerCase() && p.id !== editingPart.id
+      (p) =>
+        p.name.toLowerCase() === name.toLowerCase() &&
+        p.id !== editingPart.id &&
+        sectionsOverlap(p.sectionNames, cleanSections)
     );
     if (duplicate) {
-      setPartFormError(`Part "${name}" already exists.`);
+      const scopeLabel =
+        normalizeSectionNames(duplicate.sectionNames).length > 0
+          ? normalizeSectionNames(duplicate.sectionNames).join(', ')
+          : 'All Sections';
+      setPartFormError(`Part "${name}" already exists in ${scopeLabel}.`);
       return;
     }
 
     onSavePart({
       ...editingPart,
       name,
-      compatibleModelIds: models.map((m) => m.id),
+      sectionNames: cleanSections,
+      compatibleModelIds: models
+        .filter((m) => sectionsOverlap(m.sectionNames, cleanSections))
+        .map((m) => m.id),
       allowedDispositions: ['Rejected', 'Rework'],
       updatedAt: new Date().toISOString(),
     });
@@ -223,9 +424,11 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
 
   const openNewSection = () => {
     setSectionFormError(null);
+    setCustomModalSection('');
     setEditingSection({
       id: `sec-${Date.now().toString().slice(-5)}`,
       name: '',
+      sectionNames: defaultNewSectionNames(),
       active: true,
       updatedAt: new Date().toISOString(),
     });
@@ -240,17 +443,28 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
       setSectionFormError('Responsible Section Name is required.');
       return;
     }
+    const cleanSections = normalizeSectionNames(editingSection.sectionNames);
     const duplicateName = sections.find(
-      (s) => s.name.toLowerCase() === name.toLowerCase() && s.id !== editingSection.id
+      (s) =>
+        s.name.toLowerCase() === name.toLowerCase() &&
+        s.id !== editingSection.id &&
+        sectionsOverlap(s.sectionNames, cleanSections)
     );
     if (duplicateName) {
-      setSectionFormError(`Responsible Section "${name}" already exists.`);
+      const scopeLabel =
+        normalizeSectionNames(duplicateName.sectionNames).length > 0
+          ? normalizeSectionNames(duplicateName.sectionNames).join(', ')
+          : 'All Sections';
+      setSectionFormError(
+        `Responsible Section "${name}" already exists in ${scopeLabel}.`
+      );
       return;
     }
 
     onSaveSection({
       ...editingSection,
       name,
+      sectionNames: cleanSections,
       updatedAt: new Date().toISOString(),
     });
     setEditingSection(null);
@@ -358,7 +572,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Models ({models.length})
+            Models ({isSectionUser ? scopedModels.length : models.length})
           </button>
           <button
             type="button"
@@ -369,7 +583,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Parts ({parts.length})
+            Parts ({isSectionUser ? scopedParts.length : parts.length})
           </button>
           <button
             type="button"
@@ -380,7 +594,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Responsible Sections ({sections.length})
+            Responsible Sections ({isSectionUser ? scopedSections.length : sections.length})
           </button>
           <button
             type="button"
@@ -453,64 +667,204 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
         </div>
       </div>
 
+      {/* SECTION FILTER BAR FOR MODELS, PARTS & RESPONSIBLE SECTIONS */}
+      {(subTab === 'models' || subTab === 'parts' || subTab === 'sections') && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-white p-3">
+          {isSectionUser ? (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-700">
+              <span className="font-semibold text-slate-500">User Section:</span>
+              <span className="rounded-lg border border-blue-700 bg-blue-700 px-2.5 py-1 text-xs font-semibold text-white">
+                {lockedSectionName}
+              </span>
+              <span className="text-[11px] text-slate-500">
+                Showing items assigned to {lockedSectionName} + shared all-section items.
+              </span>
+            </div>
+          ) : (
+            <>
+              <span className="mr-1 text-xs font-semibold text-slate-500">
+                User Section:
+              </span>
+              <button
+                type="button"
+                onClick={() => setCatalogSectionFilter('ALL')}
+                className={`inline-flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                  catalogSectionFilter === 'ALL'
+                    ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <span>All Sections</span>
+                <span className="font-mono opacity-80">
+                  (
+                  {subTab === 'models'
+                    ? models.length
+                    : subTab === 'parts'
+                      ? parts.length
+                      : sections.length}
+                  )
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setCatalogSectionFilter('__SHARED__')}
+                className={`inline-flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                  catalogSectionFilter === '__SHARED__'
+                    ? 'border-slate-800 bg-slate-800 text-white'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <span>Shared (All)</span>
+                <span className="font-mono opacity-80">
+                  (
+                  {subTab === 'models'
+                    ? sharedModelsCount
+                    : subTab === 'parts'
+                      ? sharedPartsCount
+                      : sharedSectionsCount}
+                  )
+                </span>
+              </button>
+
+              {availableSections.map((secName) => {
+                const count =
+                  subTab === 'models'
+                    ? models.filter((m) =>
+                        normalizeSectionNames(m.sectionNames).some(
+                          (s) => s.toLowerCase() === secName.toLowerCase()
+                        )
+                      ).length
+                    : subTab === 'parts'
+                      ? parts.filter((p) =>
+                          normalizeSectionNames(p.sectionNames).some(
+                            (s) => s.toLowerCase() === secName.toLowerCase()
+                          )
+                        ).length
+                      : sections.filter((sec) =>
+                          normalizeSectionNames(sec.sectionNames).some(
+                            (s) => s.toLowerCase() === secName.toLowerCase()
+                          )
+                        ).length;
+                const isSelected = catalogSectionFilter.toLowerCase() === secName.toLowerCase();
+                return (
+                  <button
+                    key={secName}
+                    type="button"
+                    onClick={() => setCatalogSectionFilter(secName)}
+                    className={`inline-flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'border-blue-700 bg-blue-700 text-white'
+                        : 'border-slate-200 bg-white text-slate-800 hover:border-blue-300 hover:bg-blue-50/40'
+                    }`}
+                  >
+                    <span>{secName}</span>
+                    <span className="font-mono opacity-80">({count})</span>
+                  </button>
+                );
+              })}
+            </>
+          )}
+        </div>
+      )}
+
       {/* MODELS */}
       {subTab === 'models' && (
         <section className="rounded-xl border border-slate-200 bg-white">
-          <div className="border-b border-slate-200 px-5 py-4 sm:px-6">
-            <h2 className="text-base font-semibold text-slate-900">
-              Models Validation Registry
-            </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-4 sm:px-6">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                Models Validation Registry
+              </h2>
+              {catalogSectionFilter !== 'ALL' &&
+                catalogSectionFilter !== '__SHARED__' &&
+                sharedModelsCount > 0 && (
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Showing models assigned to <strong>{catalogSectionFilter}</strong> (+{' '}
+                    {sharedModelsCount} shared all-section models also available).
+                  </p>
+                )}
+            </div>
           </div>
 
           <div className="divide-y divide-slate-200">
-            {models.length === 0 ? (
+            {filteredModels.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500">
-                No Models added yet. Click <strong>Add Model</strong> to add one — it will
-                automatically link with all Parts.
+                {models.length === 0 ? (
+                  <>
+                    No Models added yet. Click <strong>Add Model</strong> to add one — it will
+                    automatically link with matching Parts.
+                  </>
+                ) : (
+                  <>
+                    No Models assigned specifically to{' '}
+                    <strong>
+                      {catalogSectionFilter === '__SHARED__'
+                        ? 'Shared (All Sections)'
+                        : catalogSectionFilter}
+                    </strong>
+                    . Click <strong>Add Model</strong> to create one for this section.
+                  </>
+                )}
               </div>
             ) : (
-              models.map((m) => {
+              filteredModels.map((m) => {
                 const mappedParts = parts.filter((p) =>
                   p.compatibleModelIds.includes(m.id)
                 );
-              return (
-                <div
-                  key={m.id}
-                  className="flex flex-col gap-3 p-5 sm:flex-row sm:items-center sm:justify-between sm:px-6"
-                >
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-semibold text-slate-900">
-                        {m.name}
-                      </span>
-                      <span className="text-slate-300">·</span>
-                      <span
-                        className={`text-xs font-semibold ${
-                          m.status === 'Active' ? 'text-emerald-700' : 'text-red-700'
-                        }`}
-                      >
-                        {m.status}
-                      </span>
-                    </div>
-                    <div className="mt-1 text-xs text-slate-500">
-                      {mappedParts.length} mapped compatible parts
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setModelFormError(null);
-                      setEditingModel({ ...m });
-                    }}
-                    className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                const modelSecs = normalizeSectionNames(m.sectionNames);
+                return (
+                  <div
+                    key={m.id}
+                    className="flex flex-col gap-3 p-5 sm:flex-row sm:items-center sm:justify-between sm:px-6"
                   >
-                    <Pencil className="h-3.5 w-3.5" />
-                    <span>Edit</span>
-                  </button>
-                </div>
-              );
-            })
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-slate-900">
+                          {m.name}
+                        </span>
+                        <span className="text-slate-300">·</span>
+                        <span
+                          className={`text-xs font-semibold ${
+                            m.status === 'Active' ? 'text-emerald-700' : 'text-red-700'
+                          }`}
+                        >
+                          {m.status}
+                        </span>
+                        <span className="text-slate-300">·</span>
+                        <span
+                          className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                            modelSecs.length > 0
+                              ? 'bg-blue-50 text-blue-800 border border-blue-200'
+                              : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {modelSecs.length > 0 ? modelSecs.join(', ') : 'All Sections'}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-xs text-slate-500">
+                        {mappedParts.length} mapped compatible parts
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setModelFormError(null);
+                        setCustomModalSection('');
+                        setEditingModel({
+                          ...m,
+                          sectionNames: normalizeSectionNames(m.sectionNames),
+                        });
+                      }}
+                      className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      <span>Edit</span>
+                    </button>
+                  </div>
+                );
+              })
             )}
           </div>
         </section>
@@ -519,23 +873,48 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
       {/* PARTS */}
       {subTab === 'parts' && (
         <section className="rounded-xl border border-slate-200 bg-white">
-          <div className="border-b border-slate-200 px-5 py-4 sm:px-6">
-            <h2 className="text-base font-semibold text-slate-900">
-              Parts Validation &amp; Model Compatibility
-            </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-4 sm:px-6">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                Parts Validation &amp; Model Compatibility
+              </h2>
+              {catalogSectionFilter !== 'ALL' &&
+                catalogSectionFilter !== '__SHARED__' &&
+                sharedPartsCount > 0 && (
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Showing parts assigned to <strong>{catalogSectionFilter}</strong> (+{' '}
+                    {sharedPartsCount} shared all-section parts also available).
+                  </p>
+                )}
+            </div>
           </div>
 
           <div className="divide-y divide-slate-200">
-            {parts.length === 0 ? (
+            {filteredParts.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500">
-                No Parts added yet. Click <strong>Add Part</strong> to add one — it will
-                automatically link with all Models and allow both Rejected &amp; Rework.
+                {parts.length === 0 ? (
+                  <>
+                    No Parts added yet. Click <strong>Add Part</strong> to add one — it will
+                    automatically link with matching Models and allow both Rejected &amp; Rework.
+                  </>
+                ) : (
+                  <>
+                    No Parts assigned specifically to{' '}
+                    <strong>
+                      {catalogSectionFilter === '__SHARED__'
+                        ? 'Shared (All Sections)'
+                        : catalogSectionFilter}
+                    </strong>
+                    . Click <strong>Add Part</strong> to create one for this section.
+                  </>
+                )}
               </div>
             ) : (
-              parts.map((p) => {
+              filteredParts.map((p) => {
                 const modelNames = p.compatibleModelIds
                   .map((id) => models.find((m) => m.id === id)?.name ?? id)
                   .join(', ');
+                const partSecs = normalizeSectionNames(p.sectionNames);
                 return (
                   <div
                     key={p.id}
@@ -554,13 +933,26 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                         >
                           {p.active ? 'Active' : 'Inactive'}
                         </span>
+                        <span className="text-slate-300">·</span>
+                        <span
+                          className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                            partSecs.length > 0
+                              ? 'bg-blue-50 text-blue-800 border border-blue-200'
+                              : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {partSecs.length > 0 ? partSecs.join(', ') : 'All Sections'}
+                        </span>
                       </div>
                       <div className="mt-1 text-xs text-slate-600">
                         {models.length === 0 ? (
                           <span>Auto-links automatically as Models are added</span>
                         ) : (
                           <>
-                            Linked Models: <span className="font-medium">{modelNames || 'All'}</span>
+                            Linked Models:{' '}
+                            <span className="font-medium">
+                              {modelNames || 'None in selected section(s)'}
+                            </span>
                           </>
                         )}
                       </div>
@@ -570,9 +962,10 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                       type="button"
                       onClick={() => {
                         setPartFormError(null);
+                        setCustomModalSection('');
                         setEditingPart({
                           ...p,
-                          compatibleModelIds: models.map((m) => m.id),
+                          sectionNames: normalizeSectionNames(p.sectionNames),
                           allowedDispositions: ['Rejected', 'Rework'],
                         });
                       }}
@@ -596,47 +989,87 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
             <h2 className="text-base font-semibold text-slate-900">
               Responsible Sections Validation Registry
             </h2>
+            {!isSectionUser &&
+              catalogSectionFilter !== 'ALL' &&
+              catalogSectionFilter !== '__SHARED__' &&
+              sharedSectionsCount > 0 && (
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Showing responsible sections assigned to <strong>{catalogSectionFilter}</strong> (+{' '}
+                  {sharedSectionsCount} shared all-section entries also available).
+                </p>
+              )}
           </div>
 
           <div className="divide-y divide-slate-200">
-            {sections.length === 0 ? (
+            {filteredSections.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500">
-                No Responsible Sections added yet. You can write a Section Name directly on the
-                Defect Notes screen or add preset Sections here.
+                {sections.length === 0 ? (
+                  <>
+                    No Responsible Sections added yet. Click <strong>Add Section</strong> to add
+                    responsible sections for defect attribution.
+                  </>
+                ) : (
+                  <>
+                    No Responsible Sections assigned specifically to{' '}
+                    <strong>
+                      {catalogSectionFilter === '__SHARED__'
+                        ? 'Shared (All Sections)'
+                        : catalogSectionFilter}
+                    </strong>
+                    . Click <strong>Add Section</strong> to create one for this user section.
+                  </>
+                )}
               </div>
             ) : (
-              sections.map((sec) => (
-                <div
-                  key={sec.id}
-                  className="flex flex-col gap-3 p-5 sm:flex-row sm:items-center sm:justify-between sm:px-6"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-slate-900">
-                      {sec.name}
-                    </span>
-                    <span className="text-slate-300">·</span>
-                    <span
-                      className={`text-xs font-semibold ${
-                        sec.active ? 'text-emerald-700' : 'text-red-700'
-                      }`}
-                    >
-                      {sec.active ? 'Active' : 'Inactive'}
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSectionFormError(null);
-                      setEditingSection({ ...sec });
-                    }}
-                    className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+              filteredSections.map((sec) => {
+                const secScopes = normalizeSectionNames(sec.sectionNames);
+                return (
+                  <div
+                    key={sec.id}
+                    className="flex flex-col gap-3 p-5 sm:flex-row sm:items-center sm:justify-between sm:px-6"
                   >
-                    <Pencil className="h-3.5 w-3.5" />
-                    <span>Edit</span>
-                  </button>
-                </div>
-              ))
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-slate-900">
+                        {sec.name}
+                      </span>
+                      <span className="text-slate-300">·</span>
+                      <span
+                        className={`text-xs font-semibold ${
+                          sec.active ? 'text-emerald-700' : 'text-red-700'
+                        }`}
+                      >
+                        {sec.active ? 'Active' : 'Inactive'}
+                      </span>
+                      <span className="text-slate-300">·</span>
+                      <span
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                          secScopes.length > 0
+                            ? 'border border-blue-200 bg-blue-50 text-blue-800'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {secScopes.length > 0 ? secScopes.join(', ') : 'All Sections'}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSectionFormError(null);
+                        setCustomModalSection('');
+                        setEditingSection({
+                          ...sec,
+                          sectionNames: normalizeSectionNames(sec.sectionNames),
+                        });
+                      }}
+                      className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      <span>Edit</span>
+                    </button>
+                  </div>
+                );
+              })
             )}
           </div>
         </section>
@@ -664,6 +1097,31 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                 />
               </div>
 
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">
+                  Test User Section (Login Account)
+                </label>
+                <select
+                  value={testEntrySection}
+                  disabled={isSectionUser}
+                  onChange={(e) => setTestEntrySection(e.target.value)}
+                  className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 disabled:bg-slate-100"
+                >
+                  {!isSectionUser && <option value="">All / Unrestricted (Main Control)</option>}
+                  {availableSections.map((secName) => (
+                    <option key={secName} value={secName}>
+                      {secName}
+                    </option>
+                  ))}
+                </select>
+                {testEntrySection.trim() && (
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Line Option for {testEntrySection.trim()}:{' '}
+                    <strong>{effectiveTestLineEnabled ? 'Enabled' : 'Disabled'}</strong>
+                  </p>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700">
@@ -674,7 +1132,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                     onChange={(e) => setTestModelId(e.target.value)}
                     className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                   >
-                    {models.map((m) => (
+                    {scopedModels.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.name} ({m.status})
                       </option>
@@ -691,7 +1149,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                     onChange={(e) => setTestPartId(e.target.value)}
                     className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                   >
-                    {parts.map((p) => (
+                    {scopedParts.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name} ({p.active ? 'Active' : 'Inactive'})
                       </option>
@@ -700,7 +1158,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                 </div>
               </div>
 
-              {lineEnabled && (
+              {effectiveTestLineEnabled && (
                 <div>
                   <label className="block text-xs font-semibold text-slate-700">
                     Test Line
@@ -957,6 +1415,118 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                   <option value="Discontinued">Discontinued (Blocked)</option>
                 </select>
               </div>
+
+              {/* Section Assignment for Model */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800">
+                    Section Assignment
+                  </span>
+                  <span className="text-[11px] font-medium text-slate-500">
+                    {normalizeSectionNames(editingModel.sectionNames).length === 0
+                      ? 'Shared (All Sections)'
+                      : `${normalizeSectionNames(editingModel.sectionNames).length} selected`}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setEditingModel({ ...editingModel, sectionNames: [] })}
+                    className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                      normalizeSectionNames(editingModel.sectionNames).length === 0
+                        ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    All Sections (Shared)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cur = normalizeSectionNames(editingModel.sectionNames);
+                      if (cur.length === 0) {
+                        const fallbackSec = availableSections[0] || activeSection.trim() || 'TQC';
+                        setEditingModel({ ...editingModel, sectionNames: [fallbackSec] });
+                      }
+                    }}
+                    className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                      normalizeSectionNames(editingModel.sectionNames).length > 0
+                        ? 'border-blue-700 bg-blue-700 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Specific Section(s)
+                  </button>
+                </div>
+
+                {(() => {
+                  const selectedSet = new Set(
+                    normalizeSectionNames(editingModel.sectionNames).map((s) => s.toLowerCase())
+                  );
+                  const chipList = Array.from(
+                    new Set([...availableSections, ...normalizeSectionNames(editingModel.sectionNames)])
+                  );
+                  return (
+                    <>
+                      {chipList.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {chipList.map((sec) => {
+                            const active = selectedSet.has(sec.toLowerCase());
+                            return (
+                              <button
+                                key={sec}
+                                type="button"
+                                onClick={() => {
+                                  const cur = normalizeSectionNames(editingModel.sectionNames);
+                                  const next = active
+                                    ? cur.filter((x) => x.toLowerCase() !== sec.toLowerCase())
+                                    : [...cur, sec];
+                                  setEditingModel({ ...editingModel, sectionNames: next });
+                                }}
+                                className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                                  active
+                                    ? 'border-blue-700 bg-blue-50 text-blue-900'
+                                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                                }`}
+                              >
+                                {active ? '✓ ' : ''}
+                                {sec}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-1.5 pt-1">
+                        <input
+                          type="text"
+                          value={customModalSection}
+                          onChange={(e) => setCustomModalSection(e.target.value)}
+                          placeholder="Add section name (e.g. Winding)..."
+                          className="min-h-[36px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const clean = customModalSection.trim();
+                            if (!clean) return;
+                            const cur = normalizeSectionNames(editingModel.sectionNames);
+                            setEditingModel({
+                              ...editingModel,
+                              sectionNames: normalizeSectionNames([...cur, clean]),
+                            });
+                            setCustomModalSection('');
+                          }}
+                          className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
+                        >
+                          Add
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
             </div>
 
             <div className="mt-6 flex justify-end gap-2 border-t border-slate-200 pt-4">
@@ -1023,9 +1593,128 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                 />
               </div>
 
+              {/* Section Assignment for Part */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800">
+                    Section Assignment
+                  </span>
+                  <span className="text-[11px] font-medium text-slate-500">
+                    {normalizeSectionNames(editingPart.sectionNames).length === 0
+                      ? 'Shared (All Sections)'
+                      : `${normalizeSectionNames(editingPart.sectionNames).length} selected`}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setEditingPart({ ...editingPart, sectionNames: [] })}
+                    className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                      normalizeSectionNames(editingPart.sectionNames).length === 0
+                        ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    All Sections (Shared)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cur = normalizeSectionNames(editingPart.sectionNames);
+                      if (cur.length === 0) {
+                        const fallbackSec = availableSections[0] || activeSection.trim() || 'TQC';
+                        setEditingPart({ ...editingPart, sectionNames: [fallbackSec] });
+                      }
+                    }}
+                    className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                      normalizeSectionNames(editingPart.sectionNames).length > 0
+                        ? 'border-blue-700 bg-blue-700 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Specific Section(s)
+                  </button>
+                </div>
+
+                {(() => {
+                  const selectedSet = new Set(
+                    normalizeSectionNames(editingPart.sectionNames).map((s) => s.toLowerCase())
+                  );
+                  const chipList = Array.from(
+                    new Set([...availableSections, ...normalizeSectionNames(editingPart.sectionNames)])
+                  );
+                  return (
+                    <>
+                      {chipList.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {chipList.map((sec) => {
+                            const active = selectedSet.has(sec.toLowerCase());
+                            return (
+                              <button
+                                key={sec}
+                                type="button"
+                                onClick={() => {
+                                  const cur = normalizeSectionNames(editingPart.sectionNames);
+                                  const next = active
+                                    ? cur.filter((x) => x.toLowerCase() !== sec.toLowerCase())
+                                    : [...cur, sec];
+                                  setEditingPart({ ...editingPart, sectionNames: next });
+                                }}
+                                className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                                  active
+                                    ? 'border-blue-700 bg-blue-50 text-blue-900'
+                                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                                }`}
+                              >
+                                {active ? '✓ ' : ''}
+                                {sec}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-1.5 pt-1">
+                        <input
+                          type="text"
+                          value={customModalSection}
+                          onChange={(e) => setCustomModalSection(e.target.value)}
+                          placeholder="Add section name (e.g. Winding)..."
+                          className="min-h-[36px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const clean = customModalSection.trim();
+                            if (!clean) return;
+                            const cur = normalizeSectionNames(editingPart.sectionNames);
+                            setEditingPart({
+                              ...editingPart,
+                              sectionNames: normalizeSectionNames([...cur, clean]),
+                            });
+                            setCustomModalSection('');
+                          }}
+                          className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
+                        >
+                          Add
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+
               <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-900">
-                This part automatically links with all existing and newly added Models (
-                <strong>{models.length}</strong> models currently) and supports both{' '}
+                Automatically links with{' '}
+                <strong>
+                  {
+                    models.filter((m) =>
+                      sectionsOverlap(m.sectionNames, editingPart.sectionNames)
+                    ).length
+                  }
+                </strong>{' '}
+                matching Models in the selected Section(s) and supports both{' '}
                 <strong>Rejected</strong> and <strong>Rework</strong>.
               </div>
 
@@ -1108,6 +1797,118 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                 />
               </div>
 
+              {/* User Section Assignment for Responsible Section */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800">
+                    User Section Assignment
+                  </span>
+                  <span className="text-[11px] font-medium text-slate-500">
+                    {normalizeSectionNames(editingSection.sectionNames).length === 0
+                      ? 'Shared (All Sections)'
+                      : `${normalizeSectionNames(editingSection.sectionNames).length} selected`}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setEditingSection({ ...editingSection, sectionNames: [] })}
+                    className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                      normalizeSectionNames(editingSection.sectionNames).length === 0
+                        ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    All Sections (Shared)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cur = normalizeSectionNames(editingSection.sectionNames);
+                      if (cur.length === 0) {
+                        const fallbackSec = availableSections[0] || activeSection.trim() || 'TQC';
+                        setEditingSection({ ...editingSection, sectionNames: [fallbackSec] });
+                      }
+                    }}
+                    className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                      normalizeSectionNames(editingSection.sectionNames).length > 0
+                        ? 'border-blue-700 bg-blue-700 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Specific Section(s)
+                  </button>
+                </div>
+
+                {(() => {
+                  const selectedSet = new Set(
+                    normalizeSectionNames(editingSection.sectionNames).map((s) => s.toLowerCase())
+                  );
+                  const chipList = Array.from(
+                    new Set([...availableSections, ...normalizeSectionNames(editingSection.sectionNames)])
+                  );
+                  return (
+                    <>
+                      {chipList.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {chipList.map((sec) => {
+                            const active = selectedSet.has(sec.toLowerCase());
+                            return (
+                              <button
+                                key={sec}
+                                type="button"
+                                onClick={() => {
+                                  const cur = normalizeSectionNames(editingSection.sectionNames);
+                                  const next = active
+                                    ? cur.filter((x) => x.toLowerCase() !== sec.toLowerCase())
+                                    : [...cur, sec];
+                                  setEditingSection({ ...editingSection, sectionNames: next });
+                                }}
+                                className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                                  active
+                                    ? 'border-blue-700 bg-blue-50 text-blue-900'
+                                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                                }`}
+                              >
+                                {active ? '✓ ' : ''}
+                                {sec}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-1.5 pt-1">
+                        <input
+                          type="text"
+                          value={customModalSection}
+                          onChange={(e) => setCustomModalSection(e.target.value)}
+                          placeholder="Add user section name (e.g. Winding)..."
+                          className="min-h-[36px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const clean = customModalSection.trim();
+                            if (!clean) return;
+                            const cur = normalizeSectionNames(editingSection.sectionNames);
+                            setEditingSection({
+                              ...editingSection,
+                              sectionNames: normalizeSectionNames([...cur, clean]),
+                            });
+                            setCustomModalSection('');
+                          }}
+                          className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
+                        >
+                          Add
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+
               <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
                 <input
                   type="checkbox"
@@ -1120,7 +1921,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                   }
                   className="h-4 w-4 rounded border-slate-300 text-blue-700"
                 />
-                <span>Section is Active</span>
+                <span>Responsible Section is Active</span>
               </label>
             </div>
 

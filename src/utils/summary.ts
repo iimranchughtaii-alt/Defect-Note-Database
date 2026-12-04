@@ -45,6 +45,7 @@ export interface ComputedQCSummary {
   modelPareto: ParetoItem[];
   partPareto: ParetoItem[];
   sectionPareto: ParetoItem[];
+  entrySectionPareto: ParetoItem[];
   linePareto: ParetoItem[];
   dateTrend: ParetoItem[];
   groupedByModel: GroupedModelSummary[];
@@ -91,6 +92,10 @@ export function filterDefectNotes(notes: DefectNote[], filter: SummaryFilter): D
       n.responsibleSection !== filter.responsibleSection
     )
       return false;
+    if (filter.entrySection && filter.entrySection !== 'ALL') {
+      const noteSec = n.sectionName?.trim() || 'Unassigned';
+      if (noteSec !== filter.entrySection) return false;
+    }
     return true;
   });
 }
@@ -220,6 +225,19 @@ export function generateQCSummary(
     totalAffectedUnits
   );
 
+  const entrySectionPareto = buildPareto(
+    filteredNotes.map((n) => {
+      const label = n.sectionName?.trim() || defaultSectionName || 'Unassigned';
+      return {
+        key: label,
+        label,
+        unitCount: n.affectedQty,
+        disposition: n.disposition,
+      };
+    }),
+    totalAffectedUnits
+  );
+
   const linePareto = buildPareto(
     filteredNotes.map((n) => ({
       key: n.line?.trim() || 'Unassigned',
@@ -340,6 +358,7 @@ export function generateQCSummary(
     modelPareto,
     partPareto,
     sectionPareto,
+    entrySectionPareto,
     linePareto,
     dateTrend,
     groupedByModel,

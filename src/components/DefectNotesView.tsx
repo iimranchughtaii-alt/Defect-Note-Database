@@ -26,8 +26,14 @@ import {
   SecuritySettings,
   StageType,
 } from '../types/qc';
-import { DefectEntryDraft, validateDefectEntry } from '../utils/validation';
+import {
+  DefectEntryDraft,
+  matchesSectionScope,
+  normalizeSectionNames,
+  validateDefectEntry,
+} from '../utils/validation';
 import { exportSummaryToExcel, generateQCSummary } from '../utils/summary';
+import type { SectionAccountSpec } from '../services/qcCloudSync';
 
 interface DefectNotesViewProps {
   models: ProductModel[];
@@ -37,6 +43,8 @@ interface DefectNotesViewProps {
   notes: DefectNote[];
   nextDefectCode: string;
   activeSection: string;
+  isSectionLocked?: boolean;
+  sectionAccounts?: SectionAccountSpec[];
   security: SecuritySettings;
   onAddNote: (note: DefectNote) => void;
   onUpdateNote: (id: string, patch: Partial<DefectNote>) => void;
@@ -59,6 +67,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   notes,
   nextDefectCode,
   activeSection,
+  isSectionLocked = false,
+  sectionAccounts = [],
   security,
   onAddNote,
   onUpdateNote,
@@ -94,6 +104,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
 
   // Filter state for Defect Ledger
   const [searchQuery, setSearchQuery] = useState('');
+  const [filterEntrySection, setFilterEntrySection] = useState<string>('ALL');
+  const [groupByEntrySection, setGroupByEntrySection] = useState<boolean>(true);
   const [filterLine, setFilterLine] = useState<string>('ALL');
   const [filterModel, setFilterModel] = useState<string>('ALL');
   const [filterStage, setFilterStage] = useState<StageType | 'ALL'>('ALL');
@@ -134,6 +146,43 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     'model' | 'part' | 'line' | 'section' | null
   >(null);
   const [pickerSearchQuery, setPickerSearchQuery] = useState('');
+  const [pickerSectionFilter, setPickerSectionFilter] = useState<string>('ALL');
+
+  const effectiveEntrySection = isSectionLocked ? activeSection.trim() : '';
+
+  const pickerAvailableSections = useMemo(() => {
+    const set = new Set<string>();
+    if (activeSection.trim()) set.add(activeSection.trim());
+    for (const acc of sectionAccounts) {
+      if (acc.sectionName.trim()) set.add(acc.sectionName.trim());
+    }
+    for (const m of models) {
+      for (const sec of normalizeSectionNames(m.sectionNames)) {
+        set.add(sec);
+      }
+    }
+    for (const p of parts) {
+      for (const sec of normalizeSectionNames(p.sectionNames)) {
+        set.add(sec);
+      }
+    }
+    for (const ln of lines) {
+      for (const sec of normalizeSectionNames(ln.sectionNames)) {
+        set.add(sec);
+      }
+    }
+    for (const secItem of sections) {
+      for (const sec of normalizeSectionNames(secItem.sectionNames)) {
+        set.add(sec);
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [activeSection, sectionAccounts, models, parts, lines, sections]);
+
+  const visibleModels = useMemo(
+    () => models.filter((m) => matchesSectionScope(m.sectionNames, effectiveEntrySection)),
+    [models, effectiveEntrySection]
+  );
 
   const selectedModel = useMemo(
     () => models.find((m) => m.id === modelId),
@@ -142,29 +191,69 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
 
   const visibleParts = useMemo(() => {
     if (showAllPartsForTest) return parts;
-    return parts.filter((p) => p.active && (!modelId || p.compatibleModelIds.includes(modelId)));
-  }, [parts, modelId, showAllPartsForTest]);
+    return parts.filter(
+      (p) =>
+        p.active &&
+        matchesSectionScope(p.sectionNames, effectiveEntrySection) &&
+        (!modelId || p.compatibleModelIds.includes(modelId))
+    );
+  }, [parts, modelId, showAllPartsForTest, effectiveEntrySection]);
 
   const visibleLines = useMemo(() => {
     if (showInactiveLinesForTest) return lines;
-    return lines.filter((l) => l.active);
-  }, [lines, showInactiveLinesForTest]);
+    return lines.filter(
+      (l) => l.active && matchesSectionScope(l.sectionNames, effectiveEntrySection)
+    );
+  }, [lines, showInactiveLinesForTest, effectiveEntrySection]);
 
   const visibleSections = useMemo(() => {
     if (showInactiveSectionsForTest) return sections;
-    return sections.filter((s) => s.active);
-  }, [sections, showInactiveSectionsForTest]);
+    return sections.filter(
+      (s) => s.active && matchesSectionScope(s.sectionNames, effectiveEntrySection)
+    );
+  }, [sections, showInactiveSectionsForTest, effectiveEntrySection]);
 
   const selectedPart = useMemo(
     () => parts.find((p) => p.id === partId),
     [parts, partId]
   );
 
+  useEffect(() => {
+    if (!effectiveEntrySection) return;
+    if (modelId) {
+      const m = models.find((x) => x.id === modelId);
+      if (m && !matchesSectionScope(m.sectionNames, effectiveEntrySection)) {
+        setModelId('');
+      }
+    }
+    if (partId) {
+      const p = parts.find((x) => x.id === partId);
+      if (p && !matchesSectionScope(p.sectionNames, effectiveEntrySection)) {
+        setPartId('');
+      }
+    }
+    if (line.trim()) {
+      const ln = lines.find((x) => x.name.toLowerCase() === line.trim().toLowerCase());
+      if (ln && !matchesSectionScope(ln.sectionNames, effectiveEntrySection)) {
+        setLine('');
+      }
+    }
+    if (responsibleSection.trim()) {
+      const sec = sections.find(
+        (x) => x.name.toLowerCase() === responsibleSection.trim().toLowerCase()
+      );
+      if (sec && !matchesSectionScope(sec.sectionNames, effectiveEntrySection)) {
+        setResponsibleSection('');
+      }
+    }
+  }, [effectiveEntrySection, modelId, partId, line, responsibleSection, models, parts, lines, sections]);
+
   const isLineEnabled = security.lineEnabled !== false;
 
   const draft: DefectEntryDraft = {
     defectCode,
     inspectionDate,
+    ...(effectiveEntrySection ? { entrySection: effectiveEntrySection } : {}),
     ...(isLineEnabled ? { line } : {}),
     modelId,
     partId,
@@ -197,7 +286,10 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       return;
     }
     const matchingParts = parts.filter(
-      (p) => p.active && p.compatibleModelIds.includes(newModelId)
+      (p) =>
+        p.active &&
+        matchesSectionScope(p.sectionNames, effectiveEntrySection) &&
+        p.compatibleModelIds.includes(newModelId)
     );
     if (!showAllPartsForTest && partId && !matchingParts.some((p) => p.id === partId)) {
       setPartId('');
@@ -273,7 +365,12 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     const list: ProductModel[] = [];
     for (const n of notes) {
       if (seen.has(n.modelId)) continue;
-      const m = models.find((x) => x.id === n.modelId && x.status === 'Active');
+      const m = models.find(
+        (x) =>
+          x.id === n.modelId &&
+          x.status === 'Active' &&
+          matchesSectionScope(x.sectionNames, effectiveEntrySection)
+      );
       if (m) {
         seen.add(m.id);
         list.push(m);
@@ -281,7 +378,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       if (list.length >= 3) break;
     }
     return list;
-  }, [notes, models]);
+  }, [notes, models, effectiveEntrySection]);
 
   const recentSectionPicks = useMemo(() => {
     const seen = new Set<string>();
@@ -289,7 +386,12 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     for (const n of notes) {
       const key = n.responsibleSection.trim().toLowerCase();
       if (!key || seen.has(key)) continue;
-      const sec = sections.find((s) => s.active && s.name.toLowerCase() === key);
+      const sec = sections.find(
+        (s) =>
+          s.active &&
+          s.name.toLowerCase() === key &&
+          matchesSectionScope(s.sectionNames, effectiveEntrySection)
+      );
       if (sec) {
         seen.add(key);
         list.push(sec);
@@ -297,7 +399,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       if (list.length >= 3) break;
     }
     return list;
-  }, [notes, sections]);
+  }, [notes, sections, effectiveEntrySection]);
 
   const recentDefectReasons = useMemo(() => {
     const seen = new Set<string>();
@@ -315,15 +417,34 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   }, [notes]);
 
   const handleFillSample = () => {
-    const m = selectedModel ?? models.find((x) => x.status === 'Active') ?? models[0];
+    const m =
+      (selectedModel && matchesSectionScope(selectedModel.sectionNames, effectiveEntrySection)
+        ? selectedModel
+        : undefined) ??
+      visibleModels.find((x) => x.status === 'Active') ??
+      visibleModels[0];
     if (!m) {
-      onNotify?.('Add Model & Part First', 'Open the Validation tab to add Models and Parts.', 'error');
+      onNotify?.(
+        'Add Model & Part First',
+        effectiveEntrySection
+          ? `Open Validation to add Models and Parts for ${effectiveEntrySection}.`
+          : 'Open the Validation tab to add Models and Parts.',
+        'error'
+      );
       return;
     }
-    const compatible = parts.filter((p) => p.active && p.compatibleModelIds.includes(m.id));
-    const p = compatible.find((x) => x.id === partId) ?? compatible[0] ?? parts.find((x) => x.active);
-    const sec = sections.find((s) => s.active) ?? sections[0];
-    const ln = lines.find((l) => l.active) ?? lines[0];
+    const compatible = parts.filter(
+      (p) =>
+        p.active &&
+        matchesSectionScope(p.sectionNames, effectiveEntrySection) &&
+        p.compatibleModelIds.includes(m.id)
+    );
+    const p =
+      compatible.find((x) => x.id === partId) ??
+      compatible[0] ??
+      parts.find((x) => x.active && matchesSectionScope(x.sectionNames, effectiveEntrySection));
+    const sec = visibleSections.find((s) => s.active) ?? visibleSections[0];
+    const ln = visibleLines.find((l) => l.active) ?? visibleLines[0];
 
     setInspectionDate(new Date().toISOString().slice(0, 10));
     if (ln) setLine(ln.name);
@@ -388,25 +509,69 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   const partMap = useMemo(() => new Map(parts.map((p) => [p.id, p])), [parts]);
 
   const allLinesInUse = useMemo(() => {
-    const set = new Set<string>(lines.map((l) => l.name));
+    const set = new Set<string>(
+      lines
+        .filter((l) => matchesSectionScope(l.sectionNames, effectiveEntrySection))
+        .map((l) => l.name)
+    );
     for (const n of notes) {
       if (n.line) set.add(n.line);
     }
     return Array.from(set);
-  }, [lines, notes]);
+  }, [lines, notes, effectiveEntrySection]);
 
   const allSectionsInUse = useMemo(() => {
-    const set = new Set<string>(sections.map((s) => s.name));
+    const set = new Set<string>(
+      sections
+        .filter((s) => matchesSectionScope(s.sectionNames, effectiveEntrySection))
+        .map((s) => s.name)
+    );
     for (const n of notes) {
       if (n.responsibleSection) set.add(n.responsibleSection);
     }
     return Array.from(set);
-  }, [sections, notes]);
+  }, [sections, notes, effectiveEntrySection]);
+
+  const allEntrySections = useMemo(() => {
+    const set = new Set<string>();
+    for (const acc of sectionAccounts) {
+      const name = acc.sectionName.trim();
+      if (name) set.add(name);
+    }
+    if (activeSection.trim()) {
+      set.add(activeSection.trim());
+    }
+    for (const n of notes) {
+      const name = n.sectionName?.trim();
+      if (name) set.add(name);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [notes, sectionAccounts, activeSection]);
+
+  const entrySectionCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    let unassignedCount = 0;
+    for (const n of notes) {
+      const sec = n.sectionName?.trim();
+      if (!sec) {
+        unassignedCount += 1;
+      } else {
+        map.set(sec, (map.get(sec) || 0) + 1);
+      }
+    }
+    return { map, unassignedCount };
+  }, [notes]);
 
   const filteredNotes = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return notes
       .filter((n) => {
+        const entrySec = n.sectionName?.trim() || '';
+        if (filterEntrySection === '__UNASSIGNED__') {
+          if (entrySec !== '') return false;
+        } else if (filterEntrySection !== 'ALL' && entrySec !== filterEntrySection) {
+          return false;
+        }
         if (isLineEnabled && filterLine !== 'ALL' && (n.line ?? '') !== filterLine) return false;
         if (filterModel !== 'ALL' && n.modelId !== filterModel) return false;
         if (filterStage !== 'ALL' && (n.stage ?? 'Before') !== filterStage) return false;
@@ -438,11 +603,71 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
           b.inspectionDate.localeCompare(a.inspectionDate) ||
           b.createdAt.localeCompare(a.createdAt)
       );
-  }, [notes, filterLine, filterModel, filterStage, filterDisposition, filterSection, searchQuery, modelMap, partMap]);
+  }, [
+    notes,
+    filterEntrySection,
+    isLineEnabled,
+    filterLine,
+    filterModel,
+    filterStage,
+    filterDisposition,
+    filterSection,
+    searchQuery,
+    modelMap,
+    partMap,
+  ]);
 
-  const handleExportFilteredExcel = async () => {
+  const groupedByEntrySection = useMemo(() => {
+    const map = new Map<string, DefectNote[]>();
+    for (const n of filteredNotes) {
+      const key = n.sectionName?.trim() || '__UNASSIGNED__';
+      const arr = map.get(key);
+      if (arr) {
+        arr.push(n);
+      } else {
+        map.set(key, [n]);
+      }
+    }
+    return Array.from(map.entries())
+      .sort(([aKey], [bKey]) => {
+        if (aKey === '__UNASSIGNED__') return 1;
+        if (bKey === '__UNASSIGNED__') return -1;
+        return aKey.localeCompare(bKey);
+      })
+      .map(([key, list]) => ({
+        key,
+        sectionLabel: key === '__UNASSIGNED__' ? 'General / Unassigned' : key,
+        isUnassigned: key === '__UNASSIGNED__',
+        notes: list,
+        rejectedQty: list
+          .filter((n) => n.disposition === 'Rejected')
+          .reduce((s, n) => s + n.affectedQty, 0),
+        reworkQty: list
+          .filter((n) => n.disposition === 'Rework')
+          .reduce((s, n) => s + n.affectedQty, 0),
+      }));
+  }, [filteredNotes]);
+
+  const handleExportFilteredExcel = async (
+    targetNotes: DefectNote[] = filteredNotes,
+    sectionOverride?: string
+  ) => {
+    const resolvedSection =
+      sectionOverride ??
+      (filterEntrySection !== 'ALL' && filterEntrySection !== '__UNASSIGNED__'
+        ? filterEntrySection
+        : activeSection);
+    const slugSuffix =
+      sectionOverride ||
+      (filterEntrySection !== 'ALL' && filterEntrySection !== '__UNASSIGNED__'
+        ? filterEntrySection
+        : '');
+    const filePrefix = slugSuffix
+      ? `royal-fan-qc-${slugSuffix.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
+      : 'royal-fan-qc-records';
+
     const computed = generateQCSummary(
-      filteredNotes,
+      targetNotes,
       {
         datePreset: 'all',
         startDate: '',
@@ -456,14 +681,14 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       },
       models,
       parts,
-      activeSection
+      resolvedSection
     );
     const res = await exportSummaryToExcel(
       computed,
       models,
       parts,
-      'royal-fan-qc-records',
-      activeSection
+      filePrefix,
+      resolvedSection
     );
     onNotify?.(
       res.ok ? 'Excel Exported' : 'Excel Export Failed',
@@ -524,20 +749,63 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     }
   };
 
+  const editLineEnabled = useMemo(() => {
+    const sec = editSectionName.trim().toLowerCase();
+    if (!sec) return isLineEnabled;
+    const acc = sectionAccounts.find((a) => a.sectionName.trim().toLowerCase() === sec);
+    return acc?.lineEnabled ?? isLineEnabled;
+  }, [editSectionName, sectionAccounts, isLineEnabled]);
+
+  const editCompatibleLines = useMemo(
+    () =>
+      lines.filter(
+        (l) =>
+          (l.active && matchesSectionScope(l.sectionNames, editSectionName.trim())) ||
+          l.name === editLine
+      ),
+    [lines, editSectionName, editLine]
+  );
+
+  const editCompatibleSections = useMemo(
+    () =>
+      sections.filter(
+        (s) =>
+          (s.active && matchesSectionScope(s.sectionNames, editSectionName.trim())) ||
+          s.name === editSection
+      ),
+    [sections, editSectionName, editSection]
+  );
+
+  const editCompatibleModels = useMemo(
+    () =>
+      models.filter(
+        (m) =>
+          matchesSectionScope(m.sectionNames, editSectionName.trim()) ||
+          m.id === editModelId
+      ),
+    [models, editSectionName, editModelId]
+  );
+
   const editCompatibleParts = useMemo(
     () =>
       parts.filter(
         (p) =>
-          p.active && (!editModelId || p.compatibleModelIds.includes(editModelId))
+          p.active &&
+          (matchesSectionScope(p.sectionNames, editSectionName.trim()) ||
+            p.id === editPartId) &&
+          (!editModelId || p.compatibleModelIds.includes(editModelId))
       ),
-    [parts, editModelId]
+    [parts, editModelId, editSectionName, editPartId]
   );
 
   const handleEditModelChange = (newModelId: string) => {
     setEditModelId(newModelId);
     setEditValidationError(null);
     const matchingParts = parts.filter(
-      (p) => p.active && p.compatibleModelIds.includes(newModelId)
+      (p) =>
+        p.active &&
+        matchesSectionScope(p.sectionNames, editSectionName.trim()) &&
+        p.compatibleModelIds.includes(newModelId)
     );
     if (matchingParts.length > 0 && !matchingParts.some((p) => p.id === editPartId)) {
       const nextPart = matchingParts[0];
@@ -558,7 +826,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       {
         defectCode: normalizedEditCode,
         inspectionDate: editDate,
-        ...(isLineEnabled ? { line: editLine } : {}),
+        ...(editSectionName.trim() ? { entrySection: editSectionName.trim() } : {}),
+        ...(editLineEnabled ? { line: editLine } : {}),
         modelId: editModelId,
         partId: editPartId,
         stage: editStage,
@@ -571,7 +840,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       parts,
       sections,
       lines,
-      isLineEnabled
+      editLineEnabled
     );
     if (!result.isValid) {
       setEditValidationError(result.issues[0]?.message ?? 'Please fix validation errors.');
@@ -581,7 +850,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       defectCode: normalizedEditCode || undefined,
       inspectionDate: editDate,
       sectionName: editSectionName.trim(),
-      ...(isLineEnabled ? { line: editLine.trim() } : {}),
+      ...(editLineEnabled ? { line: editLine.trim() } : {}),
       modelId: editModelId,
       partId: editPartId,
       stage: editStage,
@@ -639,6 +908,190 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       </p>
     );
   };
+
+  const renderLedgerRecords = (list: DefectNote[]) => (
+    <>
+      {/* Desktop Table */}
+      <div className="hidden overflow-x-auto md:block">
+        <table className="w-full border-collapse text-left text-sm">
+          <thead>
+            <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+              <th className="px-4 py-3">Defect Note</th>
+              <th className="px-4 py-3">Date</th>
+              <th className="px-4 py-3">Department Name</th>
+              {isLineEnabled && <th className="px-4 py-3">Line</th>}
+              <th className="px-4 py-3">Model Name</th>
+              <th className="px-4 py-3">Part</th>
+              <th className="px-4 py-3">Location</th>
+              <th className="px-4 py-3">Status</th>
+              <th className="px-4 py-3 text-right">Qty</th>
+              <th className="px-4 py-3">Defect</th>
+              <th className="px-4 py-3">Responsible Section</th>
+              <th className="px-4 py-3 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-200">
+            {list.map((n) => {
+              const m = modelMap.get(n.modelId);
+              const p = partMap.get(n.partId);
+              const displaySectionName = n.sectionName?.trim() || 'Unassigned';
+              return (
+                <tr
+                  key={n.id}
+                  onClick={() => requestProtectedAction('edit', n)}
+                  className="cursor-pointer transition-colors hover:bg-slate-50"
+                >
+                  <td className="px-4 py-3 align-top font-mono text-xs font-semibold tabular-nums text-slate-900 whitespace-nowrap">
+                    {n.defectCode ? `#${n.defectCode}` : '—'}
+                  </td>
+                  <td className="px-4 py-3 align-top font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
+                    {n.inspectionDate}
+                  </td>
+                  <td className="px-4 py-3 align-top text-xs font-medium text-blue-800 whitespace-nowrap">
+                    {displaySectionName}
+                  </td>
+                  {isLineEnabled && (
+                    <td className="px-4 py-3 align-top text-xs font-semibold text-slate-900 whitespace-nowrap">
+                      {n.line || '—'}
+                    </td>
+                  )}
+                  <td className="px-4 py-3 align-top text-xs font-semibold text-slate-900">
+                    {m?.name ?? n.modelId}
+                  </td>
+                  <td className="px-4 py-3 align-top text-xs font-medium text-slate-800">
+                    {p?.name ?? n.partId}
+                  </td>
+                  <td className="px-4 py-3 align-top text-xs font-semibold text-blue-700 whitespace-nowrap">
+                    {n.stage ?? 'Before'}
+                  </td>
+                  <td className="px-4 py-3 align-top whitespace-nowrap">
+                    <span className={`text-xs ${getDispositionTextColor(n.disposition)}`}>
+                      {n.disposition}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 align-top text-right font-mono text-sm font-semibold tabular-nums text-slate-900">
+                    {n.affectedQty}
+                  </td>
+                  <td className="px-4 py-3 align-top max-w-xs text-xs text-slate-800">
+                    {n.dispositionReason}
+                  </td>
+                  <td className="px-4 py-3 align-top text-xs font-medium text-slate-900">
+                    {n.responsibleSection}
+                  </td>
+                  <td className="px-4 py-2 align-top text-right whitespace-nowrap">
+                    <div className="inline-flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          requestProtectedAction('edit', n);
+                        }}
+                        aria-label="Edit entry"
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        <span>Edit</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          requestProtectedAction('delete', n);
+                        }}
+                        aria-label="Delete entry"
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Mobile / Android Touch List */}
+      <div className="divide-y divide-slate-200 md:hidden">
+        {list.map((n) => {
+          const m = modelMap.get(n.modelId);
+          const p = partMap.get(n.partId);
+          const displaySectionName = n.sectionName?.trim() || 'Unassigned';
+          return (
+            <div
+              key={n.id}
+              className="px-4 py-4 transition-colors hover:bg-slate-50"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                <div>
+                  {n.defectCode ? (
+                    <>
+                      <span className="font-mono font-semibold text-slate-900">
+                        #{n.defectCode}
+                      </span>
+                      <span aria-hidden="true"> · </span>
+                    </>
+                  ) : null}
+                  <span className="font-mono">{n.inspectionDate}</span>
+                  <span aria-hidden="true"> · </span>
+                  <span className="font-semibold text-blue-700">
+                    {displaySectionName}
+                  </span>
+                  {isLineEnabled && n.line ? (
+                    <>
+                      <span aria-hidden="true"> · </span>
+                      <span className="font-semibold text-slate-800">
+                        {n.line}
+                      </span>
+                    </>
+                  ) : null}
+                </div>
+                <span className="font-semibold text-blue-700">
+                  {n.stage ?? 'Before'}
+                </span>
+              </div>
+              <div className="mt-1 flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-900">
+                  {m?.name ?? n.modelId} · {p?.name ?? n.partId}
+                </span>
+                <span className={getDispositionTextColor(n.disposition)}>
+                  {n.disposition} · Qty {n.affectedQty}
+                </span>
+              </div>
+              <p className="mt-1.5 text-sm font-medium text-slate-900">
+                {n.dispositionReason}
+              </p>
+              <div className="mt-2.5 flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-600">
+                  {n.responsibleSection}
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => requestProtectedAction('edit', n)}
+                    className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    <span>Edit</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => requestProtectedAction('delete', n)}
+                    className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Delete</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </>
+  );
 
   return (
     <div className="space-y-5">
@@ -830,6 +1283,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                         type="button"
                         onClick={() => {
                           setPickerSearchQuery('');
+                          setPickerSectionFilter('ALL');
                           setSearchPickerMode('line');
                         }}
                         className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 hover:underline cursor-pointer"
@@ -878,6 +1332,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                       type="button"
                       onClick={() => {
                         setPickerSearchQuery('');
+                        setPickerSectionFilter('ALL');
                         setSearchPickerMode('line');
                       }}
                       className={`mt-1.5 flex min-h-[48px] w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors cursor-pointer ${
@@ -910,7 +1365,14 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               {/* Model Unified Selector */}
               <div>
                 <div className="flex items-center justify-between gap-2">
-                  <label className="block text-xs font-semibold text-slate-800">Model</label>
+                  <label className="block text-xs font-semibold text-slate-800">
+                    Model
+                    {effectiveEntrySection && (
+                      <span className="ml-1.5 font-normal text-blue-700">
+                        · {effectiveEntrySection} ({visibleModels.length})
+                      </span>
+                    )}
+                  </label>
                   {modelId && (
                     <button
                       type="button"
@@ -925,6 +1387,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   type="button"
                   onClick={() => {
                     setPickerSearchQuery('');
+                    setPickerSectionFilter('ALL');
                     setSearchPickerMode('model');
                   }}
                   className={`mt-1.5 flex min-h-[50px] w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors cursor-pointer ${
@@ -938,11 +1401,18 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                       <div className="truncate text-sm font-semibold text-slate-900">
                         {selectedModel.name}
                         {selectedModel.status === 'Discontinued' ? ' (Discontinued)' : ''}
+                        {normalizeSectionNames(selectedModel.sectionNames).length > 0 && (
+                          <span className="ml-1.5 text-[11px] font-medium text-blue-700">
+                            · {normalizeSectionNames(selectedModel.sectionNames).join(', ')}
+                          </span>
+                        )}
                       </div>
                     ) : (
                       <div className="truncate text-sm text-slate-400">
-                        {models.length === 0
-                          ? 'No models added yet'
+                        {visibleModels.length === 0
+                          ? effectiveEntrySection
+                            ? `No models assigned to ${effectiveEntrySection}`
+                            : 'No models added yet'
                           : 'Tap to choose Model...'}
                       </div>
                     )}
@@ -995,6 +1465,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   type="button"
                   onClick={() => {
                     setPickerSearchQuery('');
+                    setPickerSectionFilter('ALL');
                     setSearchPickerMode('part');
                   }}
                   className={`mt-1.5 flex min-h-[50px] w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors cursor-pointer ${
@@ -1008,13 +1479,20 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                       <div className="truncate text-sm font-semibold text-slate-900">
                         {selectedPart.name}
                         {!selectedPart.active ? ' (Inactive)' : ''}
+                        {normalizeSectionNames(selectedPart.sectionNames).length > 0 && (
+                          <span className="ml-1.5 text-[11px] font-medium text-blue-700">
+                            · {normalizeSectionNames(selectedPart.sectionNames).join(', ')}
+                          </span>
+                        )}
                       </div>
                     ) : (
                       <div className="truncate text-sm text-slate-400">
                         {visibleParts.length === 0
                           ? selectedModel
                             ? 'No compatible active parts'
-                            : 'No parts added yet'
+                            : effectiveEntrySection
+                              ? `No parts assigned to ${effectiveEntrySection}`
+                              : 'No parts added yet'
                           : 'Tap to choose Part...'}
                       </div>
                     )}
@@ -1047,6 +1525,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   type="button"
                   onClick={() => {
                     setPickerSearchQuery('');
+                    setPickerSectionFilter('ALL');
                     setSearchPickerMode('section');
                   }}
                   className={`mt-1.5 flex min-h-[50px] w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors cursor-pointer ${
@@ -1357,8 +1836,93 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               </div>
             </div>
 
+            {/* Department / Login Section Switcher Bar (Separate View per Section on Main Control) */}
+            {!effectiveEntrySection &&
+              (allEntrySections.length > 0 || entrySectionCounts.unassignedCount > 0) && (
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setFilterEntrySection('ALL')}
+                    className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      filterEntrySection === 'ALL'
+                        ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span>All Sections</span>
+                    <span className="font-mono opacity-80">({notes.length})</span>
+                  </button>
+
+                  {allEntrySections.map((secName) => {
+                    const cnt = entrySectionCounts.map.get(secName) || 0;
+                    const isSelected = filterEntrySection === secName;
+                    return (
+                      <button
+                        key={secName}
+                        type="button"
+                        onClick={() => setFilterEntrySection(secName)}
+                        className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                          isSelected
+                            ? 'border-blue-700 bg-blue-700 text-white'
+                            : 'border-slate-200 bg-white text-slate-800 hover:border-blue-300 hover:bg-blue-50/40'
+                        }`}
+                      >
+                        <span>{secName}</span>
+                        <span className="font-mono opacity-80">({cnt})</span>
+                      </button>
+                    );
+                  })}
+
+                  {entrySectionCounts.unassignedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setFilterEntrySection('__UNASSIGNED__')}
+                      className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                        filterEntrySection === '__UNASSIGNED__'
+                          ? 'border-slate-800 bg-slate-800 text-white'
+                          : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span>Unassigned</span>
+                      <span className="font-mono opacity-80">
+                        ({entrySectionCounts.unassignedCount})
+                      </span>
+                    </button>
+                  )}
+                </div>
+
+                {filterEntrySection === 'ALL' && (
+                  <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setGroupByEntrySection(true)}
+                      className={`min-h-[32px] rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                        groupByEntrySection
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Separate by Section
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGroupByEntrySection(false)}
+                      className={`min-h-[32px] rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                        !groupByEntrySection
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Single List
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Filter Row */}
-            <div className="mt-4 flex flex-wrap items-center gap-2">
+            <div className="mt-3.5 flex flex-wrap items-center gap-2">
               <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
                 <Filter className="h-3.5 w-3.5" />
                 <span>Filters:</span>
@@ -1387,7 +1951,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 className="min-h-[40px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-blue-600 focus:outline-none"
               >
                 <option value="ALL">All Models</option>
-                {models.map((m) => (
+                {visibleModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.name}
                   </option>
@@ -1426,7 +1990,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 onChange={(e) => setFilterSection(e.target.value)}
                 className="min-h-[40px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-blue-600 focus:outline-none"
               >
-                <option value="ALL">All Sections</option>
+                <option value="ALL">All Responsible</option>
                 {allSectionsInUse.map((sec) => (
                   <option key={sec} value={sec}>
                     {sec}
@@ -1435,6 +1999,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               </select>
 
               {(searchQuery ||
+                filterEntrySection !== 'ALL' ||
                 filterLine !== 'ALL' ||
                 filterModel !== 'ALL' ||
                 filterStage !== 'ALL' ||
@@ -1444,6 +2009,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   type="button"
                   onClick={() => {
                     setSearchQuery('');
+                    setFilterEntrySection('ALL');
                     setFilterLine('ALL');
                     setFilterModel('ALL');
                     setFilterStage('ALL');
@@ -1468,192 +2034,59 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 Add a new entry or clear the active filters.
               </p>
             </div>
-          ) : (
-            <>
-              {/* Desktop Table */}
-              <div className="hidden overflow-x-auto md:block">
-                <table className="w-full border-collapse text-left text-sm">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                      <th className="px-4 py-3">Defect Note</th>
-                      <th className="px-4 py-3">Date</th>
-                      <th className="px-4 py-3">Department Name</th>
-                      {isLineEnabled && <th className="px-4 py-3">Line</th>}
-                      <th className="px-4 py-3">Model Name</th>
-                      <th className="px-4 py-3">Part</th>
-                      <th className="px-4 py-3">Location</th>
-                      <th className="px-4 py-3">Status</th>
-                      <th className="px-4 py-3 text-right">Qty</th>
-                      <th className="px-4 py-3">Defect</th>
-                      <th className="px-4 py-3">Responsible Section</th>
-                      <th className="px-4 py-3 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {filteredNotes.map((n) => {
-                      const m = modelMap.get(n.modelId);
-                      const p = partMap.get(n.partId);
-                      const displaySectionName = n.sectionName || activeSection || '—';
-                      return (
-                        <tr
-                          key={n.id}
-                          onClick={() => requestProtectedAction('edit', n)}
-                          className="cursor-pointer transition-colors hover:bg-slate-50"
-                        >
-                          <td className="px-4 py-3 align-top font-mono text-xs font-semibold tabular-nums text-slate-900 whitespace-nowrap">
-                            {n.defectCode ? `#${n.defectCode}` : '—'}
-                          </td>
-                          <td className="px-4 py-3 align-top font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
-                            {n.inspectionDate}
-                          </td>
-                          <td className="px-4 py-3 align-top text-xs font-medium text-blue-800">
-                            {displaySectionName}
-                          </td>
-                          {isLineEnabled && (
-                            <td className="px-4 py-3 align-top text-xs font-semibold text-slate-900 whitespace-nowrap">
-                              {n.line || '—'}
-                            </td>
-                          )}
-                          <td className="px-4 py-3 align-top text-xs font-semibold text-slate-900">
-                            {m?.name ?? n.modelId}
-                          </td>
-                          <td className="px-4 py-3 align-top text-xs font-medium text-slate-800">
-                            {p?.name ?? n.partId}
-                          </td>
-                          <td className="px-4 py-3 align-top text-xs font-semibold text-blue-700 whitespace-nowrap">
-                            {n.stage ?? 'Before'}
-                          </td>
-                          <td className="px-4 py-3 align-top whitespace-nowrap">
-                            <span className={`text-xs ${getDispositionTextColor(n.disposition)}`}>
-                              {n.disposition}
-                            </span>
-                          </td>
-                          <td className="px-4 py-3 align-top text-right font-mono text-sm font-semibold tabular-nums text-slate-900">
-                            {n.affectedQty}
-                          </td>
-                          <td className="px-4 py-3 align-top max-w-xs text-xs text-slate-800">
-                            {n.dispositionReason}
-                          </td>
-                          <td className="px-4 py-3 align-top text-xs font-medium text-slate-900">
-                            {n.responsibleSection}
-                          </td>
-                          <td className="px-4 py-2 align-top text-right whitespace-nowrap">
-                            <div className="inline-flex items-center justify-end gap-1.5">
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  requestProtectedAction('edit', n);
-                                }}
-                                aria-label="Edit entry"
-                                className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
-                              >
-                                <Pencil className="h-3.5 w-3.5" />
-                                <span>Edit</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  requestProtectedAction('delete', n);
-                                }}
-                                aria-label="Delete entry"
-                                className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 cursor-pointer"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                                <span>Delete</span>
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Mobile / Android Touch List */}
-              <div className="divide-y divide-slate-200 md:hidden">
-                {filteredNotes.map((n) => {
-                  const m = modelMap.get(n.modelId);
-                  const p = partMap.get(n.partId);
-                  const displaySectionName = n.sectionName || activeSection;
-                  return (
-                    <div
-                      key={n.id}
-                      className="px-4 py-4 transition-colors hover:bg-slate-50"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
-                        <div>
-                          {n.defectCode ? (
-                            <>
-                              <span className="font-mono font-semibold text-slate-900">
-                                #{n.defectCode}
-                              </span>
-                              <span aria-hidden="true"> · </span>
-                            </>
-                          ) : null}
-                          <span className="font-mono">{n.inspectionDate}</span>
-                          {displaySectionName ? (
-                            <>
-                              <span aria-hidden="true"> · </span>
-                              <span className="font-semibold text-blue-700">
-                                {displaySectionName}
-                              </span>
-                            </>
-                          ) : null}
-                          {isLineEnabled && n.line ? (
-                            <>
-                              <span aria-hidden="true"> · </span>
-                              <span className="font-semibold text-slate-800">
-                                {n.line}
-                              </span>
-                            </>
-                          ) : null}
-                        </div>
-                        <span className="font-semibold text-blue-700">
-                          {n.stage ?? 'Before'}
-                        </span>
-                      </div>
-                      <div className="mt-1 flex items-center justify-between gap-2 text-xs">
-                        <span className="font-semibold text-slate-900">
-                          {m?.name ?? n.modelId} · {p?.name ?? n.partId}
-                        </span>
-                        <span className={getDispositionTextColor(n.disposition)}>
-                          {n.disposition} · Qty {n.affectedQty}
-                        </span>
-                      </div>
-                      <p className="mt-1.5 text-sm font-medium text-slate-900">
-                        {n.dispositionReason}
-                      </p>
-                      <div className="mt-2.5 flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-slate-600">
-                          {n.responsibleSection}
-                        </span>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => requestProtectedAction('edit', n)}
-                            className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                            <span>Edit</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => requestProtectedAction('delete', n)}
-                            className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            <span>Delete</span>
-                          </button>
-                        </div>
-                      </div>
+          ) : !effectiveEntrySection && filterEntrySection === 'ALL' && groupByEntrySection ? (
+            <div className="space-y-4 p-4 sm:p-5">
+              {groupedByEntrySection.map((group) => (
+                <div
+                  key={group.key}
+                  className="overflow-hidden rounded-xl border border-slate-200 bg-white"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-bold text-[#0b1f3b]">
+                        Section: {group.sectionLabel}
+                      </span>
+                      <span className="rounded-md bg-blue-100 px-2 py-0.5 font-mono text-xs font-semibold text-blue-900 tabular-nums">
+                        {group.notes.length} {group.notes.length === 1 ? 'entry' : 'entries'}
+                      </span>
                     </div>
-                  );
-                })}
-              </div>
-            </>
+
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-mono font-semibold text-red-700 tabular-nums">
+                        Rejected {group.rejectedQty}
+                      </span>
+                      <span className="text-slate-300">·</span>
+                      <span className="font-mono font-semibold text-amber-700 tabular-nums">
+                        Rework {group.reworkQty}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setFilterEntrySection(group.key)}
+                        className="ml-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                      >
+                        View Only
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleExportFilteredExcel(
+                            group.notes,
+                            group.isUnassigned ? '' : group.sectionLabel
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                      >
+                        <FileSpreadsheet className="h-3 w-3" />
+                        <span>Excel</span>
+                      </button>
+                    </div>
+                  </div>
+                  {renderLedgerRecords(group.notes)}
+                </div>
+              ))}
+            </div>
+          ) : (
+            renderLedgerRecords(filteredNotes)
           )}
         </section>
       </div>
@@ -1728,7 +2161,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 </div>
               </div>
 
-              {isLineEnabled && (
+              {editLineEnabled && (
                 <div>
                   <label className="block text-xs font-semibold text-slate-700">
                     Line
@@ -1742,14 +2175,12 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                   >
                     <option value="">Select Line...</option>
-                    {lines
-                      .filter((l) => l.active || l.name === editLine)
-                      .map((ln) => (
-                        <option key={ln.id} value={ln.name}>
-                          {ln.name}
-                          {!ln.active ? ' (Inactive)' : ''}
-                        </option>
-                      ))}
+                    {editCompatibleLines.map((ln) => (
+                      <option key={ln.id} value={ln.name}>
+                        {ln.name}
+                        {!ln.active ? ' (Inactive)' : ''}
+                      </option>
+                    ))}
                   </select>
                 </div>
               )}
@@ -1763,7 +2194,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   onChange={(e) => handleEditModelChange(e.target.value)}
                   className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                 >
-                  {models.map((m) => (
+                  {editCompatibleModels.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.name}
                       {m.status === 'Discontinued' ? ' (Discontinued)' : ''}
@@ -1863,17 +2294,18 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700">
-                  Department Name
+                  User Section (Department)
                 </label>
                 <input
                   type="text"
+                  disabled={isSectionLocked}
                   value={editSectionName}
                   onChange={(e) => {
                     setEditSectionName(e.target.value);
                     setEditValidationError(null);
                   }}
                   placeholder="Department Name from Settings"
-                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 disabled:bg-slate-100"
                 />
               </div>
 
@@ -1889,13 +2321,12 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   }}
                   className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                 >
-                  {sections
-                    .filter((s) => s.active || s.name === editSection)
-                    .map((sec) => (
-                      <option key={sec.id} value={sec.name}>
-                        {sec.name}
-                      </option>
-                    ))}
+                  {editCompatibleSections.map((sec) => (
+                    <option key={sec.id} value={sec.name}>
+                      {sec.name}
+                      {!sec.active ? ' (Inactive)' : ''}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
@@ -2100,6 +2531,60 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               )}
             </div>
 
+            {(searchPickerMode === 'model' ||
+              searchPickerMode === 'part' ||
+              searchPickerMode === 'line' ||
+              searchPickerMode === 'section') &&
+              (effectiveEntrySection ? (
+                <div className="mt-2.5 flex items-center justify-between rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-xs text-blue-900">
+                  <span>
+                    Showing items for section:{' '}
+                    <strong className="font-semibold">{effectiveEntrySection}</strong> (+ Shared)
+                  </span>
+                </div>
+              ) : (
+                pickerAvailableSections.length > 0 && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setPickerSectionFilter('ALL')}
+                      className={`min-h-[30px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                        pickerSectionFilter === 'ALL'
+                          ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      All Sections
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPickerSectionFilter('__SHARED__')}
+                      className={`min-h-[30px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                        pickerSectionFilter === '__SHARED__'
+                          ? 'border-blue-700 bg-blue-700 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      Shared Only
+                    </button>
+                    {pickerAvailableSections.map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => setPickerSectionFilter(sec)}
+                        className={`min-h-[30px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                          pickerSectionFilter === sec
+                            ? 'border-blue-700 bg-blue-700 text-white'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {sec}
+                      </button>
+                    ))}
+                  </div>
+                )
+              ))}
+
             {(searchPickerMode === 'part' ||
               searchPickerMode === 'line' ||
               searchPickerMode === 'section') && (
@@ -2144,19 +2629,42 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               {searchPickerMode === 'model' ? (
                 (() => {
                   const q = pickerSearchQuery.trim().toLowerCase();
+                  const matchesPickerFilter = (itemSections?: string[]) => {
+                    if (effectiveEntrySection) {
+                      return matchesSectionScope(itemSections, effectiveEntrySection);
+                    }
+                    if (pickerSectionFilter === 'ALL') return true;
+                    if (pickerSectionFilter === '__SHARED__') {
+                      return normalizeSectionNames(itemSections).length === 0;
+                    }
+                    return matchesSectionScope(itemSections, pickerSectionFilter);
+                  };
                   const filtered = models
-                    .filter((m) => !q || m.name.toLowerCase().includes(q))
+                    .filter(
+                      (m) =>
+                        matchesPickerFilter(m.sectionNames) &&
+                        (!q || m.name.toLowerCase().includes(q))
+                    )
                     .sort((a, b) => (a.status === b.status ? 0 : a.status === 'Active' ? -1 : 1));
                   if (filtered.length === 0) {
                     return (
                       <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
-                        No matching model found in validation catalog.
+                        {effectiveEntrySection
+                          ? `No models found for ${effectiveEntrySection}.`
+                          : 'No matching model found in validation catalog.'}
                       </div>
                     );
                   }
                   return filtered.map((m) => {
                     const isBlocked = m.status === 'Discontinued';
                     const isSelected = modelId === m.id;
+                    const secLabels = normalizeSectionNames(m.sectionNames);
+                    const partCount = parts.filter(
+                      (p) =>
+                        p.active &&
+                        matchesSectionScope(p.sectionNames, effectiveEntrySection) &&
+                        p.compatibleModelIds.includes(m.id)
+                    ).length;
                     return (
                       <button
                         key={m.id}
@@ -2177,8 +2685,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                         <div className="min-w-0">
                           <div className="truncate text-sm font-semibold">{m.name}</div>
                           <div className="text-[11px] text-slate-500">
-                            {parts.filter((p) => p.active && p.compatibleModelIds.includes(m.id)).length}{' '}
-                            validated parts
+                            {secLabels.length > 0 ? secLabels.join(', ') : 'All Sections'} ·{' '}
+                            {partCount} validated parts
                           </div>
                         </div>
                         <span
@@ -2195,16 +2703,29 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               ) : searchPickerMode === 'part' ? (
                 (() => {
                   const q = pickerSearchQuery.trim().toLowerCase();
+                  const matchesPickerFilter = (itemSections?: string[]) => {
+                    if (effectiveEntrySection) {
+                      return matchesSectionScope(itemSections, effectiveEntrySection);
+                    }
+                    if (pickerSectionFilter === 'ALL') return true;
+                    if (pickerSectionFilter === '__SHARED__') {
+                      return normalizeSectionNames(itemSections).length === 0;
+                    }
+                    return matchesSectionScope(itemSections, pickerSectionFilter);
+                  };
                   const activeValidatedParts = parts.filter(
                     (p) =>
                       p.active &&
+                      matchesPickerFilter(p.sectionNames) &&
                       (!modelId || p.compatibleModelIds.includes(modelId)) &&
                       (!q || p.name.toLowerCase().includes(q))
                   );
                   const blockedParts = showAllPartsForTest
                     ? parts.filter(
                         (p) =>
-                          (!p.active || (modelId && !p.compatibleModelIds.includes(modelId))) &&
+                          (!p.active ||
+                            !matchesPickerFilter(p.sectionNames) ||
+                            (modelId && !p.compatibleModelIds.includes(modelId))) &&
                           (!q || p.name.toLowerCase().includes(q))
                       )
                     : [];
@@ -2215,15 +2736,22 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                       <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
                         {selectedModel
                           ? `No validated parts matching "${pickerSearchQuery}" for ${selectedModel.name}.`
-                          : 'No active parts found in validation catalog.'}
+                          : effectiveEntrySection
+                            ? `No active parts found for ${effectiveEntrySection}.`
+                            : 'No active parts found in validation catalog.'}
                       </div>
                     );
                   }
 
                   return combined.map((p) => {
                     const isCompatible = !modelId || p.compatibleModelIds.includes(modelId);
-                    const isBlocked = !p.active || !isCompatible;
+                    const isSectionAllowed = matchesSectionScope(
+                      p.sectionNames,
+                      effectiveEntrySection
+                    );
+                    const isBlocked = !p.active || !isCompatible || !isSectionAllowed;
                     const isSelected = partId === p.id;
+                    const secLabels = normalizeSectionNames(p.sectionNames);
                     return (
                       <button
                         key={p.id}
@@ -2244,7 +2772,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                         <div className="min-w-0">
                           <div className="truncate text-sm font-semibold">{p.name}</div>
                           <div className="text-[11px] text-slate-500">
-                            {p.active ? 'Active part' : 'Inactive part'}
+                            {p.active ? 'Active part' : 'Inactive part'} ·{' '}
+                            {secLabels.length > 0 ? secLabels.join(', ') : 'All Sections'}
                           </div>
                         </div>
                         <span
@@ -2254,9 +2783,11 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                         >
                           {!p.active
                             ? 'Inactive'
-                            : !isCompatible
-                              ? 'Unmapped'
-                              : 'Validated'}
+                            : !isSectionAllowed
+                              ? 'Other Section'
+                              : !isCompatible
+                                ? 'Unmapped'
+                                : 'Validated'}
                         </span>
                       </button>
                     );
@@ -2265,10 +2796,21 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               ) : searchPickerMode === 'line' ? (
                 (() => {
                   const q = pickerSearchQuery.trim().toLowerCase();
+                  const matchesPickerFilter = (itemSections?: string[]) => {
+                    if (effectiveEntrySection) {
+                      return matchesSectionScope(itemSections, effectiveEntrySection);
+                    }
+                    if (pickerSectionFilter === 'ALL') return true;
+                    if (pickerSectionFilter === '__SHARED__') {
+                      return normalizeSectionNames(itemSections).length === 0;
+                    }
+                    return matchesSectionScope(itemSections, pickerSectionFilter);
+                  };
                   const filtered = lines
                     .filter(
                       (ln) =>
                         (showInactiveLinesForTest || ln.active) &&
+                        (showInactiveLinesForTest || matchesPickerFilter(ln.sectionNames)) &&
                         (!q || ln.name.toLowerCase().includes(q))
                     )
                     .sort((a, b) => (a.active === b.active ? 0 : a.active ? -1 : 1));
@@ -2276,14 +2818,21 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   if (filtered.length === 0) {
                     return (
                       <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
-                        No matching line found in Settings.
+                        {effectiveEntrySection
+                          ? `No active lines found for ${effectiveEntrySection}.`
+                          : 'No matching line found in Settings.'}
                       </div>
                     );
                   }
 
                   return filtered.map((ln) => {
-                    const isBlocked = !ln.active;
+                    const isSectionAllowed = matchesSectionScope(
+                      ln.sectionNames,
+                      effectiveEntrySection
+                    );
+                    const isBlocked = !ln.active || !isSectionAllowed;
                     const isSelected = line.trim().toLowerCase() === ln.name.toLowerCase();
+                    const secLabels = normalizeSectionNames(ln.sectionNames);
                     const entryCount = notes.filter(
                       (n) => (n.line ?? '').toLowerCase() === ln.name.toLowerCase()
                     ).length;
@@ -2307,6 +2856,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                         <div className="min-w-0">
                           <div className="truncate text-sm font-semibold">{ln.name}</div>
                           <div className="text-[11px] text-slate-500">
+                            {secLabels.length > 0 ? secLabels.join(', ') : 'All Sections'} ·{' '}
                             {entryCount} logged {entryCount === 1 ? 'entry' : 'entries'}
                           </div>
                         </div>
@@ -2315,7 +2865,11 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                             isBlocked ? 'text-red-700' : 'text-emerald-700'
                           }`}
                         >
-                          {ln.active ? 'Active' : 'Inactive'}
+                          {!ln.active
+                            ? 'Inactive'
+                            : !isSectionAllowed
+                              ? 'Other Section'
+                              : 'Active'}
                         </span>
                       </button>
                     );
@@ -2324,10 +2878,21 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               ) : (
                 (() => {
                   const q = pickerSearchQuery.trim().toLowerCase();
+                  const matchesPickerFilter = (itemSections?: string[]) => {
+                    if (effectiveEntrySection) {
+                      return matchesSectionScope(itemSections, effectiveEntrySection);
+                    }
+                    if (pickerSectionFilter === 'ALL') return true;
+                    if (pickerSectionFilter === '__SHARED__') {
+                      return normalizeSectionNames(itemSections).length === 0;
+                    }
+                    return matchesSectionScope(itemSections, pickerSectionFilter);
+                  };
                   const filtered = sections
                     .filter(
                       (sec) =>
                         (showInactiveSectionsForTest || sec.active) &&
+                        (showInactiveSectionsForTest || matchesPickerFilter(sec.sectionNames)) &&
                         (!q || sec.name.toLowerCase().includes(q))
                     )
                     .sort((a, b) => (a.active === b.active ? 0 : a.active ? -1 : 1));
@@ -2335,15 +2900,22 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   if (filtered.length === 0) {
                     return (
                       <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
-                        No matching responsible section found in validation registry.
+                        {effectiveEntrySection
+                          ? `No active responsible sections found for ${effectiveEntrySection}.`
+                          : 'No matching responsible section found in validation registry.'}
                       </div>
                     );
                   }
 
                   return filtered.map((sec) => {
-                    const isBlocked = !sec.active;
+                    const isSectionAllowed = matchesSectionScope(
+                      sec.sectionNames,
+                      effectiveEntrySection
+                    );
+                    const isBlocked = !sec.active || !isSectionAllowed;
                     const isSelected =
                       responsibleSection.trim().toLowerCase() === sec.name.toLowerCase();
+                    const secLabels = normalizeSectionNames(sec.sectionNames);
                     const entryCount = notes.filter(
                       (n) => n.responsibleSection.toLowerCase() === sec.name.toLowerCase()
                     ).length;
@@ -2367,6 +2939,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                         <div className="min-w-0">
                           <div className="truncate text-sm font-semibold">{sec.name}</div>
                           <div className="text-[11px] text-slate-500">
+                            {secLabels.length > 0 ? secLabels.join(', ') : 'All Sections'} ·{' '}
                             {entryCount} logged {entryCount === 1 ? 'entry' : 'entries'}
                           </div>
                         </div>
@@ -2375,7 +2948,11 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                             isBlocked ? 'text-red-700' : 'text-emerald-700'
                           }`}
                         >
-                          {sec.active ? 'Active' : 'Inactive'}
+                          {!sec.active
+                            ? 'Inactive'
+                            : !isSectionAllowed
+                              ? 'Other Section'
+                              : 'Active'}
                         </span>
                       </button>
                     );

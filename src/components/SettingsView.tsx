@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -25,13 +25,24 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { ProductionLineSpec, ResponsibleSectionSpec, SecuritySettings } from '../types/qc';
+import {
+  PartSpec,
+  ProductModel,
+  ProductionLineSpec,
+  ResponsibleSectionSpec,
+  SecuritySettings,
+} from '../types/qc';
 import type {
   CloudWorkspaceDoc,
   SectionAccountSpec,
   UserWorkspaceLink,
 } from '../services/qcCloudSync';
 import { FIREBASE_AUTH_CONSOLE_URL, formatUsernameDisplay } from '../firebase';
+import {
+  matchesSectionScope,
+  normalizeSectionNames,
+  sectionsOverlap,
+} from '../utils/validation';
 
 type SettingsSectionTab = 'cloud' | 'lines' | 'department' | 'pin' | 'passwords' | 'system';
 
@@ -46,6 +57,8 @@ interface SettingsViewProps {
   activeSection: string;
   sections: ResponsibleSectionSpec[];
   lines: ProductionLineSpec[];
+  models?: ProductModel[];
+  parts?: PartSpec[];
   isSettingsUnlocked: boolean;
   onUnlockSettings: () => void;
   onLockSettings: () => void;
@@ -61,13 +74,17 @@ interface SettingsViewProps {
   cloudConnecting: boolean;
   onCloudSignIn: () => Promise<void>;
   onUsernameSignIn: (username: string, password: string) => Promise<string | null>;
-  onCreateOfficeAccount: (username: string, password: string) => Promise<string | null>;
   onCreateSectionAccount: (
     username: string,
     password: string,
-    sectionName: string
+    sectionName: string,
+    lineEnabled?: boolean
   ) => Promise<string | null>;
   onToggleSectionAccount: (accountId: string, active: boolean) => Promise<void>;
+  onUpdateSectionAccountsLineEnabled: (
+    accountIds: string[],
+    lineEnabled: boolean
+  ) => Promise<void>;
   onDeleteSectionAccount: (accountId: string) => Promise<void>;
   onCloudSignOut: () => Promise<void>;
   onConnectWorkspace: (targetWorkspaceId: string) => Promise<boolean>;
@@ -80,6 +97,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   activeSection,
   sections,
   lines,
+  models = [],
+  parts = [],
   isSettingsUnlocked,
   onUnlockSettings,
   onLockSettings,
@@ -95,9 +114,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   cloudConnecting,
   onCloudSignIn,
   onUsernameSignIn,
-  onCreateOfficeAccount,
   onCreateSectionAccount,
   onToggleSectionAccount,
+  onUpdateSectionAccountsLineEnabled,
   onDeleteSectionAccount,
   onCloudSignOut,
   onConnectWorkspace,
@@ -108,7 +127,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [sectionDraft, setSectionDraft] = useState(activeSection);
 
   // Cloud Sync & Multi-Section Auth UI state
-  const [authMode, setAuthMode] = useState<'signin' | 'create-office'>('signin');
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPass, setShowLoginPass] = useState(false);
@@ -117,6 +135,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newSecName, setNewSecName] = useState('');
   const [newSecUsername, setNewSecUsername] = useState('');
   const [newSecPassword, setNewSecPassword] = useState('');
+  const [newSecLineEnabled, setNewSecLineEnabled] = useState(true);
   const [showNewSecPass, setShowNewSecPass] = useState(false);
   const [sectionCreateError, setSectionCreateError] = useState<string | null>(null);
   const [showAdvancedCloud, setShowAdvancedCloud] = useState(false);
@@ -131,10 +150,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }, [activeSection]);
 
   // Line Settings state
+  const isSectionUser = userWorkspaceLink?.role === 'section';
+  const [lineSettingsSectionFilter, setLineSettingsSectionFilter] = useState<string>(() =>
+    userWorkspaceLink?.role === 'section' && activeSection.trim() ? activeSection.trim() : 'ALL'
+  );
   const [newLineName, setNewLineName] = useState('');
+  const [newLineSectionNames, setNewLineSectionNames] = useState<string[]>(() =>
+    userWorkspaceLink?.role === 'section' && activeSection.trim() ? [activeSection.trim()] : []
+  );
+  const [customLineSectionInput, setCustomLineSectionInput] = useState('');
   const [lineFormError, setLineFormError] = useState<string | null>(null);
   const [editingLineId, setEditingLineId] = useState<string | null>(null);
   const [editingLineName, setEditingLineName] = useState('');
+  const [editingLineSectionNames, setEditingLineSectionNames] = useState<string[]>([]);
+  const [editingLineCustomSection, setEditingLineCustomSection] = useState('');
 
   // Master Settings Tab Lock Gate state
   const [settingsUnlockInput, setSettingsUnlockInput] = useState('');
@@ -165,6 +194,77 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const unifiedPassword = security.settingsPassword;
   const settingsAccessOpen = !security.settingsLockEnabled || isSettingsUnlocked;
 
+  const loginSectionNames = useMemo(() => {
+    const map = new Map<string, string>();
+    const add = (raw?: string) => {
+      const clean = (raw ?? '').trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!map.has(key)) map.set(key, clean);
+    };
+    for (const acc of sectionAccounts) add(acc.sectionName);
+    add(activeSection);
+    for (const ln of lines) {
+      for (const s of ln.sectionNames ?? []) add(s);
+    }
+    for (const m of models) {
+      for (const s of m.sectionNames ?? []) add(s);
+    }
+    for (const p of parts) {
+      for (const s of p.sectionNames ?? []) add(s);
+    }
+    for (const sec of sections) {
+      for (const s of sec.sectionNames ?? []) add(s);
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  }, [sectionAccounts, activeSection, lines, models, parts, sections]);
+
+  const effectiveLineSettingsSection =
+    isSectionUser && activeSection.trim() ? activeSection.trim() : lineSettingsSectionFilter;
+
+  const filteredLines = useMemo(() => {
+    if (effectiveLineSettingsSection === 'ALL') return lines;
+    if (effectiveLineSettingsSection === '__SHARED__') {
+      return lines.filter((l) => normalizeSectionNames(l.sectionNames).length === 0);
+    }
+    return lines.filter((l) => matchesSectionScope(l.sectionNames, effectiveLineSettingsSection));
+  }, [lines, effectiveLineSettingsSection]);
+
+  const sharedLinesCount = useMemo(
+    () => lines.filter((l) => normalizeSectionNames(l.sectionNames).length === 0).length,
+    [lines]
+  );
+
+  const selectedScopeAccounts = useMemo(() => {
+    if (
+      effectiveLineSettingsSection === 'ALL' ||
+      effectiveLineSettingsSection === '__SHARED__'
+    ) {
+      return [];
+    }
+    const target = effectiveLineSettingsSection.toLowerCase();
+    return sectionAccounts.filter((a) => a.sectionName.trim().toLowerCase() === target);
+  }, [sectionAccounts, effectiveLineSettingsSection]);
+
+  const isSelectedScopeLineEnabled = useMemo(() => {
+    if (selectedScopeAccounts.length > 0) {
+      return selectedScopeAccounts[0].lineEnabled ?? security.lineEnabled;
+    }
+    return security.lineEnabled;
+  }, [selectedScopeAccounts, security.lineEnabled]);
+
+  const isOwnerAccount =
+    Boolean(cloudUser && cloudWorkspace && cloudWorkspace.ownerId === cloudUser.uid);
+
+  const handleSelectLineSectionScope = (scope: string) => {
+    setLineSettingsSectionFilter(scope);
+    if (scope === 'ALL' || scope === '__SHARED__') {
+      setNewLineSectionNames([]);
+    } else {
+      setNewLineSectionNames([scope]);
+    }
+  };
+
   const handleUnlockSettingsTab = (e: React.FormEvent) => {
     e.preventDefault();
     if (settingsUnlockInput !== unifiedPassword) {
@@ -185,8 +285,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setLineFormError('Enter a Line name (e.g. AC Line, DC Line).');
       return;
     }
-    if (lines.some((l) => l.name.toLowerCase() === trimmed.toLowerCase())) {
-      setLineFormError(`Line "${trimmed}" already exists.`);
+    const cleanSections = normalizeSectionNames(newLineSectionNames);
+    const duplicate = lines.find(
+      (l) =>
+        l.name.toLowerCase() === trimmed.toLowerCase() &&
+        sectionsOverlap(l.sectionNames, cleanSections)
+    );
+    if (duplicate) {
+      const scopeLabel =
+        normalizeSectionNames(duplicate.sectionNames).length > 0
+          ? normalizeSectionNames(duplicate.sectionNames).join(', ')
+          : 'All Sections';
+      setLineFormError(`Line "${trimmed}" already exists in ${scopeLabel}.`);
       return;
     }
     setLineFormError(null);
@@ -194,10 +304,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       id: `line-${Date.now().toString().slice(-6)}`,
       name: trimmed,
       active: true,
+      sectionNames: cleanSections,
       updatedAt: new Date().toISOString(),
     });
     setNewLineName('');
-    onNotify?.('Line Added', `"${trimmed}" is now available for Entry validation.`, 'success');
+    onNotify?.(
+      'Line Added',
+      cleanSections.length > 0
+        ? `"${trimmed}" added for ${cleanSections.join(', ')}.`
+        : `"${trimmed}" added for All Sections.`,
+      'success'
+    );
   };
 
   const handleSaveEditedLine = (line: ProductionLineSpec) => {
@@ -206,12 +323,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setLineFormError('Line name cannot be empty.');
       return;
     }
-    if (
-      lines.some(
-        (l) => l.id !== line.id && l.name.toLowerCase() === trimmed.toLowerCase()
-      )
-    ) {
-      setLineFormError(`Line "${trimmed}" already exists.`);
+    const cleanSections = normalizeSectionNames(editingLineSectionNames);
+    const duplicate = lines.find(
+      (l) =>
+        l.id !== line.id &&
+        l.name.toLowerCase() === trimmed.toLowerCase() &&
+        sectionsOverlap(l.sectionNames, cleanSections)
+    );
+    if (duplicate) {
+      const scopeLabel =
+        normalizeSectionNames(duplicate.sectionNames).length > 0
+          ? normalizeSectionNames(duplicate.sectionNames).join(', ')
+          : 'All Sections';
+      setLineFormError(`Line "${trimmed}" already exists in ${scopeLabel}.`);
       return;
     }
     setLineFormError(null);
@@ -219,12 +343,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {
         ...line,
         name: trimmed,
+        sectionNames: cleanSections,
         updatedAt: new Date().toISOString(),
       },
       line.name
     );
     setEditingLineId(null);
     setEditingLineName('');
+    setEditingLineSectionNames([]);
     onNotify?.('Line Updated', `Updated to "${trimmed}".`, 'success');
   };
 
@@ -599,35 +725,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           {!cloudUser ? (
             <div className="mx-auto max-w-lg space-y-4">
-              <div className="grid grid-cols-2 gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthMode('signin');
-                    setAuthError(null);
-                  }}
-                  className={`min-h-[40px] rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                    authMode === 'signin'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Username / Section Login
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthMode('create-office');
-                    setAuthError(null);
-                  }}
-                  className={`min-h-[40px] rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                    authMode === 'create-office'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Create Main Office Account
-                </button>
+              <div className="rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3 text-xs text-blue-900">
+                <div className="font-semibold">Sign In Only</div>
+                <p className="mt-0.5 text-[11px] text-blue-800">
+                  Section User IDs are created by the Main Office Admin. Enter your assigned Section Username &amp; Password below, or sign in with Admin Google Account.
+                </p>
               </div>
 
               <form
@@ -642,10 +744,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     setAuthError('Password must be at least 6 characters.');
                     return;
                   }
-                  const err =
-                    authMode === 'signin'
-                      ? await onUsernameSignIn(loginUsername, loginPassword)
-                      : await onCreateOfficeAccount(loginUsername, loginPassword);
+                  const err = await onUsernameSignIn(loginUsername, loginPassword);
                   if (err) {
                     setAuthError(err);
                   } else {
@@ -677,7 +776,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     htmlFor="settings-auth-username"
                     className="block text-xs font-semibold text-slate-700"
                   >
-                    {authMode === 'signin' ? 'Section or Office Username' : 'Main Office Username'}
+                    Section or Office Username
                   </label>
                   <input
                     id="settings-auth-username"
@@ -688,11 +787,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       setAuthError(null);
                       setLoginUsername(e.target.value);
                     }}
-                    placeholder={
-                      authMode === 'signin'
-                        ? 'e.g. winding, assembly, office'
-                        : 'e.g. office or admin'
-                    }
+                    placeholder="e.g. winding, assembly, office"
                     className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                   />
                 </div>
@@ -717,7 +812,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <input
                     id="settings-auth-password"
                     type={showLoginPass ? 'text' : 'password'}
-                    autoComplete={authMode === 'signin' ? 'current-password' : 'new-password'}
+                    autoComplete="current-password"
                     value={loginPassword}
                     onChange={(e) => {
                       setAuthError(null);
@@ -734,13 +829,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-700 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
                 >
                   <LogIn className="h-4 w-4" />
-                  <span>
-                    {cloudConnecting
-                      ? 'Connecting...'
-                      : authMode === 'signin'
-                        ? 'Sign In to Cloud Database'
-                        : 'Create Main Office Account'}
-                  </span>
+                  <span>{cloudConnecting ? 'Connecting...' : 'Sign In to Cloud Database'}</span>
                 </button>
               </form>
 
@@ -908,20 +997,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         setSectionCreateError('Maximum 20 section devices reached in this workspace.');
                         return;
                       }
-                      const err = await onCreateSectionAccount(cleanUser, newSecPassword, cleanSec);
+                      const err = await onCreateSectionAccount(
+                        cleanUser,
+                        newSecPassword,
+                        cleanSec,
+                        newSecLineEnabled
+                      );
                       if (err) {
                         setSectionCreateError(err);
                       } else {
                         setNewSecName('');
                         setNewSecUsername('');
                         setNewSecPassword('');
+                        setNewSecLineEnabled(true);
                       }
                     }}
-                    className="grid grid-cols-1 gap-3 sm:grid-cols-4"
+                    className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5"
                   >
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-700">
-                        Section Name
+                        User Section Name
                       </label>
                       <input
                         type="text"
@@ -931,15 +1026,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           setSectionCreateError(null);
                           setNewSecName(e.target.value);
                         }}
-                        placeholder="e.g. Winding"
+                        placeholder="e.g. Winding, TQC"
                         className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
                       />
                       <datalist id="cloud-section-suggestions">
-                        {sections
-                          .filter((s) => s.active)
-                          .map((s) => (
-                            <option key={s.id} value={s.name} />
-                          ))}
+                        {loginSectionNames.map((secName) => (
+                          <option key={secName} value={secName} />
+                        ))}
                       </datalist>
                     </div>
 
@@ -984,7 +1077,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       />
                     </div>
 
-                    <div className="flex items-end">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        Line Field Option
+                      </label>
+                      <div className="mt-1 grid min-h-[42px] grid-cols-2 gap-1 rounded-lg border border-slate-300 bg-white p-1">
+                        <button
+                          type="button"
+                          onClick={() => setNewSecLineEnabled(true)}
+                          className={`rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                            newSecLineEnabled
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Enabled
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewSecLineEnabled(false)}
+                          className={`rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                            !newSecLineEnabled
+                              ? 'bg-red-700 text-white'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Disabled
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-end sm:col-span-2 lg:col-span-1">
                       <button
                         type="submit"
                         disabled={cloudConnecting}
@@ -1003,54 +1126,107 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         above.
                       </div>
                     ) : (
-                      sectionAccounts.map((acc) => (
-                        <div
-                          key={acc.id}
-                          className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-sm font-semibold text-slate-900">
-                                {acc.sectionName}
-                              </span>
-                              <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-800">
-                                @{acc.username}
-                              </span>
-                              <span
-                                className={`text-[11px] font-semibold ${
-                                  acc.active ? 'text-emerald-700' : 'text-red-700'
+                      sectionAccounts.map((acc) => {
+                        const accLineOn = acc.lineEnabled ?? security.lineEnabled;
+                        const matchingModelsCount = models.filter((m) =>
+                          matchesSectionScope(m.sectionNames, acc.sectionName)
+                        ).length;
+                        const matchingPartsCount = parts.filter((p) =>
+                          matchesSectionScope(p.sectionNames, acc.sectionName)
+                        ).length;
+                        const matchingLinesCount = lines.filter((l) =>
+                          matchesSectionScope(l.sectionNames, acc.sectionName)
+                        ).length;
+                        const matchingRespCount = sections.filter((s) =>
+                          matchesSectionScope(s.sectionNames, acc.sectionName)
+                        ).length;
+
+                        return (
+                          <div
+                            key={acc.id}
+                            className="flex flex-col gap-3 px-4 py-3.5 lg:flex-row lg:items-center lg:justify-between"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-semibold text-slate-900">
+                                  {acc.sectionName}
+                                </span>
+                                <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-800">
+                                  @{acc.username}
+                                </span>
+                                <span
+                                  className={`text-[11px] font-semibold ${
+                                    acc.active ? 'text-emerald-700' : 'text-red-700'
+                                  }`}
+                                >
+                                  {acc.active ? 'Active' : 'Disabled'}
+                                </span>
+                                <span
+                                  className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${
+                                    accLineOn
+                                      ? 'border-blue-200 bg-blue-50 text-blue-800'
+                                      : 'border-slate-200 bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  Line: {accLineOn ? 'On' : 'Off'}
+                                </span>
+                              </div>
+                              <div className="mt-1 font-mono text-[11px] text-slate-500">
+                                Models: {matchingModelsCount} · Parts: {matchingPartsCount} · Lines:{' '}
+                                {matchingLinesCount} · Responsible: {matchingRespCount}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                disabled={cloudConnecting}
+                                onClick={() =>
+                                  void onUpdateSectionAccountsLineEnabled([acc.id], !accLineOn)
+                                }
+                                className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                                  accLineOn
+                                    ? 'border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100'
+                                    : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
                                 }`}
                               >
-                                {acc.active ? 'Active' : 'Disabled'}
-                              </span>
+                                {accLineOn ? 'Disable Line' : 'Enable Line'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleSelectLineSectionScope(acc.sectionName);
+                                  setSettingsTab('lines');
+                                }}
+                                className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                              >
+                                Configure Lines
+                              </button>
+                              <button
+                                type="button"
+                                disabled={cloudConnecting}
+                                onClick={() => void onToggleSectionAccount(acc.id, !acc.active)}
+                                className={`min-h-[34px] rounded-lg border px-3 py-1 text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                                  acc.active
+                                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                    : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
+                                }`}
+                              >
+                                {acc.active ? 'Disable' : 'Enable'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={cloudConnecting}
+                                onClick={() => void onDeleteSectionAccount(acc.id)}
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 whitespace-nowrap cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                <span>Remove</span>
+                              </button>
                             </div>
                           </div>
-
-                          <div className="flex items-center gap-2 shrink-0">
-                            <button
-                              type="button"
-                              disabled={cloudConnecting}
-                              onClick={() => void onToggleSectionAccount(acc.id, !acc.active)}
-                              className={`min-h-[34px] rounded-lg border px-3 py-1 text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                                acc.active
-                                  ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                                  : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
-                              }`}
-                            >
-                              {acc.active ? 'Disable' : 'Enable'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={cloudConnecting}
-                              onClick={() => void onDeleteSectionAccount(acc.id)}
-                              className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 whitespace-nowrap cursor-pointer"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              <span>Remove</span>
-                            </button>
-                          </div>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 </div>
@@ -1189,7 +1365,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </section>
       )}
 
-      {/* TAB 1: LINE SETTINGS (ENABLE / DISABLE + AC LINE, DC LINE, OR ANY CUSTOM LINE) */}
+      {/* TAB 1: LINE SETTINGS (PER-SECTION ENABLE/DISABLE + SECTION-SCOPED LINES) */}
       {settingsTab === 'lines' && (
         <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4">
@@ -1197,35 +1373,124 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <SlidersHorizontal className="mt-0.5 h-5 w-5 shrink-0 text-blue-700" />
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
-                  Line Validation List (AC Line / DC Line / Custom)
+                  Line Validation List &amp; Per-Section Line Toggle
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  Enable or Disable Line on the Defect tab, or manage active Lines below.
+                  Enable or Disable the Line field per Login Section, or assign Lines separately per
+                  section.
                 </p>
               </div>
             </div>
             <span className="font-mono text-xs font-semibold tabular-nums text-slate-600">
-              {lines.filter((l) => l.active).length} active · {lines.length} total
+              {filteredLines.filter((l) => l.active).length} active · {filteredLines.length} shown
             </span>
           </div>
 
-          {/* ENABLE / DISABLE LINE ON DEFECT TAB */}
+          {/* LOGIN SECTION SELECTOR BAR */}
+          {!isSectionUser && (
+            <div className="mt-4 flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+              <span className="mr-1 text-xs font-semibold text-slate-500">User Section:</span>
+              <button
+                type="button"
+                onClick={() => handleSelectLineSectionScope('ALL')}
+                className={`inline-flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                  effectiveLineSettingsSection === 'ALL'
+                    ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <span>Main Control / All ({lines.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSelectLineSectionScope('__SHARED__')}
+                className={`inline-flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                  effectiveLineSettingsSection === '__SHARED__'
+                    ? 'border-slate-800 bg-slate-800 text-white'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <span>Shared ({sharedLinesCount})</span>
+              </button>
+
+              {loginSectionNames.map((secName) => {
+                const count = lines.filter((l) =>
+                  matchesSectionScope(l.sectionNames, secName)
+                ).length;
+                const matchingAcc = sectionAccounts.find(
+                  (a) => a.sectionName.trim().toLowerCase() === secName.toLowerCase()
+                );
+                const accLineOn = matchingAcc
+                  ? matchingAcc.lineEnabled ?? security.lineEnabled
+                  : null;
+                const isSelected =
+                  effectiveLineSettingsSection.toLowerCase() === secName.toLowerCase();
+                return (
+                  <button
+                    key={secName}
+                    type="button"
+                    onClick={() => handleSelectLineSectionScope(secName)}
+                    className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'border-blue-700 bg-blue-700 text-white'
+                        : 'border-slate-200 bg-white text-slate-800 hover:border-blue-300 hover:bg-blue-50/40'
+                    }`}
+                  >
+                    <span>{secName}</span>
+                    <span className="font-mono opacity-80">({count})</span>
+                    {accLineOn !== null && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-mono ${
+                          isSelected
+                            ? 'bg-white/20 text-white'
+                            : accLineOn
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : 'bg-red-50 text-red-700'
+                        }`}
+                      >
+                        {accLineOn ? 'ON' : 'OFF'}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* ENABLE / DISABLE LINE ON DEFECT TAB (PER-SECTION OR GLOBAL) */}
           <div className="mt-4 flex flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <div className="text-sm font-semibold text-slate-900">
-                Line Option on Defect Tab
+                {selectedScopeAccounts.length > 0
+                  ? `Line Option for "${effectiveLineSettingsSection}" (${selectedScopeAccounts
+                      .map((a) => `@${a.username}`)
+                      .join(', ')})`
+                  : 'Line Option on Defect Tab (Workspace Default)'}
               </div>
               <div className="mt-0.5 text-xs text-slate-600">
-                {security.lineEnabled
-                  ? 'Enabled: Line field is shown on Defect tab and validated before saving.'
-                  : 'Disabled: Line field is hidden on Defect tab and validation passes without Line.'}
+                {selectedScopeAccounts.length > 0
+                  ? isSelectedScopeLineEnabled
+                    ? `Enabled for ${effectiveLineSettingsSection}: Line field is visible and validated on their mobile/PC.`
+                    : `Disabled for ${effectiveLineSettingsSection}: Line field is hidden and bypassed for this login section.`
+                  : security.lineEnabled
+                    ? 'Enabled: Line field is shown on Defect tab and validated before saving.'
+                    : 'Disabled: Line field is hidden on Defect tab and validation passes without Line.'}
               </div>
             </div>
             <div className="grid grid-cols-2 gap-1 rounded-lg border border-slate-200 bg-white p-1 shrink-0">
               <button
                 type="button"
+                disabled={cloudConnecting || (selectedScopeAccounts.length > 0 && !isOwnerAccount)}
                 onClick={() => {
-                  if (!security.lineEnabled) {
+                  if (selectedScopeAccounts.length > 0) {
+                    if (!isSelectedScopeLineEnabled) {
+                      void onUpdateSectionAccountsLineEnabled(
+                        selectedScopeAccounts.map((a) => a.id),
+                        true
+                      );
+                    }
+                  } else if (!security.lineEnabled) {
                     onUpdateSecurity({ ...security, lineEnabled: true });
                     onNotify?.(
                       'Line Enabled',
@@ -1234,8 +1499,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     );
                   }
                 }}
-                className={`min-h-[38px] rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                  security.lineEnabled
+                className={`min-h-[38px] rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer ${
+                  (selectedScopeAccounts.length > 0
+                    ? isSelectedScopeLineEnabled
+                    : security.lineEnabled)
                     ? 'bg-emerald-600 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
@@ -1244,8 +1511,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
               <button
                 type="button"
+                disabled={cloudConnecting || (selectedScopeAccounts.length > 0 && !isOwnerAccount)}
                 onClick={() => {
-                  if (security.lineEnabled) {
+                  if (selectedScopeAccounts.length > 0) {
+                    if (isSelectedScopeLineEnabled) {
+                      void onUpdateSectionAccountsLineEnabled(
+                        selectedScopeAccounts.map((a) => a.id),
+                        false
+                      );
+                    }
+                  } else if (security.lineEnabled) {
                     onUpdateSecurity({ ...security, lineEnabled: false });
                     onNotify?.(
                       'Line Disabled',
@@ -1254,8 +1529,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     );
                   }
                 }}
-                className={`min-h-[38px] rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                  !security.lineEnabled
+                className={`min-h-[38px] rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer ${
+                  !(selectedScopeAccounts.length > 0
+                    ? isSelectedScopeLineEnabled
+                    : security.lineEnabled)
                     ? 'bg-red-700 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
@@ -1265,27 +1542,132 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
 
+          {/* ADD LINE FORM WITH SECTION ASSIGNMENT */}
           <form
             onSubmit={handleAddLine}
-            className="mt-5 flex flex-col gap-2.5 sm:flex-row sm:items-center"
+            className="mt-5 space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-4"
           >
-            <input
-              type="text"
-              value={newLineName}
-              onChange={(e) => {
-                setLineFormError(null);
-                setNewLineName(e.target.value);
-              }}
-              placeholder="Enter Line name (e.g. AC Line, DC Line, Line 1...)"
-              className="min-h-[44px] flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
-            />
-            <button
-              type="submit"
-              className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
-            >
-              <Plus className="h-4 w-4" />
-              <span>Add Line</span>
-            </button>
+            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+              <input
+                type="text"
+                value={newLineName}
+                onChange={(e) => {
+                  setLineFormError(null);
+                  setNewLineName(e.target.value);
+                }}
+                placeholder="Enter Line name (e.g. AC Line, DC Line, Winding Line 1...)"
+                className="min-h-[44px] flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Add Line</span>
+              </button>
+            </div>
+
+            <div className="space-y-2 border-t border-slate-200 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-slate-700">
+                  Assign Line to Login Section(s):
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setNewLineSectionNames([])}
+                    className={`min-h-[30px] rounded-md border px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                      normalizeSectionNames(newLineSectionNames).length === 0
+                        ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    All Sections (Shared)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (normalizeSectionNames(newLineSectionNames).length === 0) {
+                        const fallback =
+                          effectiveLineSettingsSection !== 'ALL' &&
+                          effectiveLineSettingsSection !== '__SHARED__'
+                            ? effectiveLineSettingsSection
+                            : loginSectionNames[0] || activeSection.trim() || 'TQC';
+                        setNewLineSectionNames([fallback]);
+                      }
+                    }}
+                    className={`min-h-[30px] rounded-md border px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                      normalizeSectionNames(newLineSectionNames).length > 0
+                        ? 'border-blue-700 bg-blue-700 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Specific Section(s)
+                  </button>
+                </div>
+              </div>
+
+              {(() => {
+                const selectedSet = new Set(
+                  normalizeSectionNames(newLineSectionNames).map((s) => s.toLowerCase())
+                );
+                const chipList = Array.from(
+                  new Set([...loginSectionNames, ...normalizeSectionNames(newLineSectionNames)])
+                );
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {chipList.map((sec) => {
+                      const active = selectedSet.has(sec.toLowerCase());
+                      return (
+                        <button
+                          key={sec}
+                          type="button"
+                          onClick={() => {
+                            const cur = normalizeSectionNames(newLineSectionNames);
+                            const next = active
+                              ? cur.filter((x) => x.toLowerCase() !== sec.toLowerCase())
+                              : [...cur, sec];
+                            setNewLineSectionNames(next);
+                          }}
+                          className={`min-h-[30px] rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                            active
+                              ? 'border-blue-700 bg-blue-50 text-blue-900'
+                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          {active ? '✓ ' : ''}
+                          {sec}
+                        </button>
+                      );
+                    })}
+
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="text"
+                        value={customLineSectionInput}
+                        onChange={(e) => setCustomLineSectionInput(e.target.value)}
+                        placeholder="Other section..."
+                        className="min-h-[30px] w-32 rounded-lg border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const clean = customLineSectionInput.trim();
+                          if (!clean) return;
+                          setNewLineSectionNames(
+                            normalizeSectionNames([...newLineSectionNames, clean])
+                          );
+                          setCustomLineSectionInput('');
+                        }}
+                        className="min-h-[30px] rounded-lg border border-slate-300 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
+                      >
+                        Add
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
           </form>
 
           {lineFormError && (
@@ -1295,54 +1677,139 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           <div className="mt-5 divide-y divide-slate-200 rounded-xl border border-slate-200">
-            {lines.length === 0 ? (
+            {filteredLines.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500">
-                No Lines added yet. Add AC Line, DC Line, or any custom Line above.
+                {lines.length === 0
+                  ? 'No Lines added yet. Add AC Line, DC Line, or any custom Line above.'
+                  : `No Lines found for ${
+                      effectiveLineSettingsSection === '__SHARED__'
+                        ? 'Shared (All Sections)'
+                        : effectiveLineSettingsSection
+                    }. Add one above.`}
               </div>
             ) : (
-              lines.map((line) => {
+              filteredLines.map((line) => {
                 const isEditing = editingLineId === line.id;
+                const lineSecs = normalizeSectionNames(line.sectionNames);
                 return (
                   <div
                     key={line.id}
                     className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
                   >
                     {isEditing ? (
-                      <div className="flex flex-1 items-center gap-2">
-                        <input
-                          type="text"
-                          autoFocus
-                          value={editingLineName}
-                          onChange={(e) => {
-                            setLineFormError(null);
-                            setEditingLineName(e.target.value);
-                          }}
-                          className="min-h-[40px] flex-1 rounded-lg border border-blue-500 bg-white px-3 py-1.5 text-sm text-slate-900 focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => handleSaveEditedLine(line)}
-                          className="min-h-[40px] rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
-                        >
-                          Save
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingLineId(null);
-                            setEditingLineName('');
-                            setLineFormError(null);
-                          }}
-                          className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 hover:bg-slate-50 cursor-pointer"
-                          aria-label="Cancel edit"
-                        >
-                          <X className="h-4 w-4" />
-                        </button>
+                      <div className="flex-1 space-y-2.5">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            autoFocus
+                            value={editingLineName}
+                            onChange={(e) => {
+                              setLineFormError(null);
+                              setEditingLineName(e.target.value);
+                            }}
+                            className="min-h-[40px] flex-1 rounded-lg border border-blue-500 bg-white px-3 py-1.5 text-sm text-slate-900 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleSaveEditedLine(line)}
+                            className="min-h-[40px] rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingLineId(null);
+                              setEditingLineName('');
+                              setEditingLineSectionNames([]);
+                              setEditingLineCustomSection('');
+                              setLineFormError(null);
+                            }}
+                            className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 hover:bg-slate-50 cursor-pointer"
+                            aria-label="Cancel edit"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditingLineSectionNames([])}
+                            className={`min-h-[28px] rounded-md border px-2 py-0.5 text-[11px] font-semibold cursor-pointer ${
+                              normalizeSectionNames(editingLineSectionNames).length === 0
+                                ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
+                                : 'border-slate-200 bg-white text-slate-700'
+                            }`}
+                          >
+                            All Sections (Shared)
+                          </button>
+                          {Array.from(
+                            new Set([
+                              ...loginSectionNames,
+                              ...normalizeSectionNames(editingLineSectionNames),
+                            ])
+                          ).map((sec) => {
+                            const active = normalizeSectionNames(editingLineSectionNames).some(
+                              (s) => s.toLowerCase() === sec.toLowerCase()
+                            );
+                            return (
+                              <button
+                                key={sec}
+                                type="button"
+                                onClick={() => {
+                                  const cur = normalizeSectionNames(editingLineSectionNames);
+                                  const next = active
+                                    ? cur.filter((x) => x.toLowerCase() !== sec.toLowerCase())
+                                    : [...cur, sec];
+                                  setEditingLineSectionNames(next);
+                                }}
+                                className={`min-h-[28px] rounded-md border px-2 py-0.5 text-[11px] font-semibold cursor-pointer ${
+                                  active
+                                    ? 'border-blue-700 bg-blue-50 text-blue-900'
+                                    : 'border-slate-200 bg-white text-slate-600'
+                                }`}
+                              >
+                                {active ? '✓ ' : ''}
+                                {sec}
+                              </button>
+                            );
+                          })}
+                          <input
+                            type="text"
+                            value={editingLineCustomSection}
+                            onChange={(e) => setEditingLineCustomSection(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                const clean = editingLineCustomSection.trim();
+                                if (!clean) return;
+                                setEditingLineSectionNames(
+                                  normalizeSectionNames([...editingLineSectionNames, clean])
+                                );
+                                setEditingLineCustomSection('');
+                              }
+                            }}
+                            placeholder="Add section..."
+                            className="min-h-[28px] w-28 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px]"
+                          />
+                        </div>
                       </div>
                     ) : (
                       <>
                         <div className="min-w-0">
-                          <div className="text-sm font-semibold text-slate-900">{line.name}</div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-slate-900">{line.name}</span>
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                                lineSecs.length > 0
+                                  ? 'border border-blue-200 bg-blue-50 text-blue-800'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {lineSecs.length > 0 ? lineSecs.join(', ') : 'All Sections'}
+                            </span>
+                          </div>
                           <div
                             className={`mt-0.5 text-xs font-medium ${
                               line.active ? 'text-emerald-700' : 'text-red-700'
@@ -1381,6 +1848,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             onClick={() => {
                               setEditingLineId(line.id);
                               setEditingLineName(line.name);
+                              setEditingLineSectionNames(normalizeSectionNames(line.sectionNames));
+                              setEditingLineCustomSection('');
                               setLineFormError(null);
                             }}
                             className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
@@ -1422,48 +1891,58 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </h3>
               <p className="mt-0.5 text-xs text-slate-500">
                 Applied automatically to every entry in Excel&apos;s Department Name column and
-                export filenames (no separate lock needed inside Settings).
+                export filenames (separate from Defect Responsible Section).
               </p>
             </div>
           </div>
 
-          <form
-            onSubmit={handleSaveSection}
-            className="mx-auto mt-5 max-w-xl space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-5"
-          >
-            <div>
-              <label
-                htmlFor="settings-active-section"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Active Department / Section Name
-              </label>
-              <input
-                id="settings-active-section"
-                type="text"
-                list="settings-section-suggestions"
-                value={sectionDraft}
-                onChange={(e) => setSectionDraft(e.target.value)}
-                placeholder="e.g. Ceiling Conveyor, Winding, Assembly..."
-                className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-              />
-              <datalist id="settings-section-suggestions">
-                {sections
-                  .filter((s) => s.active)
-                  .map((s) => (
-                    <option key={s.id} value={s.name} />
-                  ))}
-              </datalist>
+          {isSectionUser ? (
+            <div className="mx-auto mt-5 max-w-xl rounded-xl border border-blue-200 bg-blue-50/70 p-5 text-xs text-blue-950 space-y-1.5">
+              <div className="font-semibold text-sm">
+                Assigned Section: {activeSection || userWorkspaceLink?.sectionName}
+              </div>
+              <p className="text-blue-900/90">
+                Your login account is locked to this Department Name by Main Office Admin. All
+                entries and summaries on this device automatically use this section.
+              </p>
             </div>
-
-            <button
-              type="submit"
-              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+          ) : (
+            <form
+              onSubmit={handleSaveSection}
+              className="mx-auto mt-5 max-w-xl space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-5"
             >
-              <CheckCircle2 className="h-4 w-4" />
-              <span>Save Section Name</span>
-            </button>
-          </form>
+              <div>
+                <label
+                  htmlFor="settings-active-section"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Active Department / Section Name
+                </label>
+                <input
+                  id="settings-active-section"
+                  type="text"
+                  list="settings-section-suggestions"
+                  value={sectionDraft}
+                  onChange={(e) => setSectionDraft(e.target.value)}
+                  placeholder="e.g. Ceiling Conveyor, Winding, Assembly..."
+                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                />
+                <datalist id="settings-section-suggestions">
+                  {loginSectionNames.map((secName) => (
+                    <option key={secName} value={secName} />
+                  ))}
+                </datalist>
+              </div>
+
+              <button
+                type="submit"
+                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                <span>Save Section Name</span>
+              </button>
+            </form>
+          )}
         </section>
       )}
 

@@ -13,6 +13,7 @@ import {
 export interface DefectEntryDraft {
   defectCode?: string;
   inspectionDate: string;
+  entrySection?: string;
   line?: string;
   modelId: string;
   partId: string;
@@ -21,6 +22,42 @@ export interface DefectEntryDraft {
   affectedQty: number | string;
   dispositionReason: string;
   responsibleSection: string;
+}
+
+export function normalizeSectionNames(names?: string[]): string[] {
+  if (!Array.isArray(names)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of names) {
+    const trimmed = String(raw ?? '').trim().slice(0, 120);
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+
+export function matchesSectionScope(
+  itemSections: string[] | undefined,
+  targetSection: string | undefined
+): boolean {
+  const sec = (targetSection ?? '').trim().toLowerCase();
+  if (!sec) return true;
+  const cleaned = normalizeSectionNames(itemSections);
+  if (cleaned.length === 0) return true;
+  return cleaned.some((s) => s.toLowerCase() === sec);
+}
+
+export function sectionsOverlap(
+  a: string[] | undefined,
+  b: string[] | undefined
+): boolean {
+  const listA = normalizeSectionNames(a).map((s) => s.toLowerCase());
+  const listB = normalizeSectionNames(b).map((s) => s.toLowerCase());
+  if (listA.length === 0 || listB.length === 0) return true;
+  return listA.some((s) => listB.includes(s));
 }
 
 /**
@@ -96,6 +133,16 @@ export function validateDefectEntry(
         ruleName: 'Line Active Status',
         message: `Line "${matchedLine.name}" is Inactive and blocked.`,
       });
+    } else if (
+      draft.entrySection?.trim() &&
+      !matchesSectionScope(matchedLine.sectionNames, draft.entrySection)
+    ) {
+      issues.push({
+        field: 'line',
+        level: 'error',
+        ruleName: 'Section Line Scope',
+        message: `Line "${matchedLine.name}" belongs to ${normalizeSectionNames(matchedLine.sectionNames).join(', ')}, not "${draft.entrySection.trim()}".`,
+      });
     }
   }
 
@@ -124,6 +171,16 @@ export function validateDefectEntry(
       ruleName: 'Section Active Status',
       message: `Responsible Section "${matchedSection.name}" is Inactive and blocked.`,
     });
+  } else if (
+    draft.entrySection?.trim() &&
+    !matchesSectionScope(matchedSection.sectionNames, draft.entrySection)
+  ) {
+    issues.push({
+      field: 'responsibleSection',
+      level: 'error',
+      ruleName: 'Section Responsible Scope',
+      message: `Responsible Section "${matchedSection.name}" belongs to ${normalizeSectionNames(matchedSection.sectionNames).join(', ')}, not "${draft.entrySection.trim()}".`,
+    });
   }
 
   // 3. Model Data Validation
@@ -143,6 +200,16 @@ export function validateDefectEntry(
       level: 'error',
       ruleName: 'Active Model Policy',
       message: `Model "${model.name}" is Discontinued and blocked.`,
+    });
+  } else if (
+    draft.entrySection?.trim() &&
+    !matchesSectionScope(model.sectionNames, draft.entrySection)
+  ) {
+    issues.push({
+      field: 'modelId',
+      level: 'error',
+      ruleName: 'Section Model Scope',
+      message: `Model "${model.name}" belongs to ${normalizeSectionNames(model.sectionNames).join(', ')}, not "${draft.entrySection.trim()}".`,
     });
   }
 
@@ -164,6 +231,17 @@ export function validateDefectEntry(
         level: 'error',
         ruleName: 'Part Active Status',
         message: `Part "${part.name}" is marked Inactive.`,
+      });
+    }
+    if (
+      draft.entrySection?.trim() &&
+      !matchesSectionScope(part.sectionNames, draft.entrySection)
+    ) {
+      issues.push({
+        field: 'partId',
+        level: 'error',
+        ruleName: 'Section Part Scope',
+        message: `Part "${part.name}" belongs to ${normalizeSectionNames(part.sectionNames).join(', ')}, not "${draft.entrySection.trim()}".`,
       });
     }
     if (model && !part.compatibleModelIds.includes(model.id)) {
@@ -224,6 +302,7 @@ export function auditSavedNote(
   return validateDefectEntry(
     {
       inspectionDate: note.inspectionDate,
+      entrySection: note.sectionName,
       ...(lineEnabled && note.line !== undefined ? { line: note.line } : {}),
       modelId: note.modelId,
       partId: note.partId,

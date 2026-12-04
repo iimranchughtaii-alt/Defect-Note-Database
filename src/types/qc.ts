@@ -8,6 +8,7 @@ export interface ProductModel {
   id: string;
   name: string;
   status: ModelStatus;
+  sectionNames?: string[]; // Empty or omitted = All Sections (Shared)
   updatedAt: string;
 }
 
@@ -16,6 +17,7 @@ export interface PartSpec {
   name: string;
   compatibleModelIds: string[];
   allowedDispositions: DispositionType[];
+  sectionNames?: string[]; // Empty or omitted = All Sections (Shared)
   active: boolean;
   updatedAt: string;
 }
@@ -23,6 +25,7 @@ export interface PartSpec {
 export interface ResponsibleSectionSpec {
   id: string;
   name: string;
+  sectionNames?: string[]; // Empty or omitted = All Sections (Shared)
   active: boolean;
   updatedAt: string;
 }
@@ -30,6 +33,7 @@ export interface ResponsibleSectionSpec {
 export interface ProductionLineSpec {
   id: string;
   name: string;
+  sectionNames?: string[]; // Empty or omitted = All Sections (Shared)
   active: boolean;
   updatedAt: string;
 }
@@ -84,6 +88,7 @@ export interface SummaryFilter {
   stage: StageType | 'ALL';
   disposition: DispositionType | 'ALL';
   responsibleSection: string; // 'ALL' or section name
+  entrySection?: string; // 'ALL' or login/department section name
 }
 
 export interface SavedSummarySnapshot {

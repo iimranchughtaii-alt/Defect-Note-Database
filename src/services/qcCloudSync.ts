@@ -61,6 +61,7 @@ export interface SectionAccountSpec {
   email: string;
   sectionName: string;
   active: boolean;
+  lineEnabled?: boolean;
   updatedAt: string;
 }
 
@@ -83,6 +84,21 @@ function sanitizeId(raw: string, fallbackPrefix = 'item'): string {
 
 function clampString(val: unknown, maxLen: number): string {
   return typeof val === 'string' ? val.trim().slice(0, maxLen) : '';
+}
+
+function normalizeSectionNamesList(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of val) {
+    const clean = clampString(item, 120);
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 30) break;
+  }
+  return out;
 }
 
 function toIsoString(ts: unknown): string {
@@ -241,6 +257,7 @@ export async function ensureUserWorkspace(
         memberUids,
         name: clampString(m.name, 120) || 'Unnamed Model',
         status: m.status === 'Discontinued' ? 'Discontinued' : 'Active',
+        sectionNames: normalizeSectionNamesList(m.sectionNames),
         createdBy: wsId,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -264,6 +281,7 @@ export async function ensureUserWorkspace(
           .map((mid) => sanitizeId(mid, 'model'))
           .slice(0, 200),
         allowedDispositions: ['Rejected', 'Rework'],
+        sectionNames: normalizeSectionNamesList(p.sectionNames),
         active: p.active !== false,
         createdBy: wsId,
         createdAt: serverTimestamp(),
@@ -283,6 +301,7 @@ export async function ensureUserWorkspace(
         workspaceOwnerId: wsId,
         memberUids,
         name: clampString(sec.name, 120) || 'Section',
+        sectionNames: normalizeSectionNamesList(sec.sectionNames),
         active: sec.active !== false,
         createdBy: wsId,
         createdAt: serverTimestamp(),
@@ -302,6 +321,7 @@ export async function ensureUserWorkspace(
         workspaceOwnerId: wsId,
         memberUids,
         name: clampString(ln.name, 80) || 'AC Line',
+        sectionNames: normalizeSectionNamesList(ln.sectionNames),
         active: ln.active !== false,
         createdBy: wsId,
         createdAt: serverTimestamp(),
@@ -512,10 +532,12 @@ export function subscribeToWorkspaceBundle(
       (snap) => {
         const list: ProductModel[] = snap.docs.map((d) => {
           const x = d.data();
+          const secList = normalizeSectionNamesList(x.sectionNames);
           return {
             id: String(x.id || d.id),
             name: String(x.name || ''),
             status: x.status === 'Discontinued' ? 'Discontinued' : 'Active',
+            ...(secList.length > 0 ? { sectionNames: secList } : {}),
             updatedAt: toIsoString(x.updatedAt),
           };
         });
@@ -540,6 +562,7 @@ export function subscribeToWorkspaceBundle(
       (snap) => {
         const list: PartSpec[] = snap.docs.map((d) => {
           const x = d.data();
+          const secList = normalizeSectionNamesList(x.sectionNames);
           return {
             id: String(x.id || d.id),
             name: String(x.name || ''),
@@ -547,6 +570,7 @@ export function subscribeToWorkspaceBundle(
               ? x.compatibleModelIds.map(String)
               : [],
             allowedDispositions: ['Rejected', 'Rework'],
+            ...(secList.length > 0 ? { sectionNames: secList } : {}),
             active: x.active !== false,
             updatedAt: toIsoString(x.updatedAt),
           };
@@ -572,9 +596,11 @@ export function subscribeToWorkspaceBundle(
       (snap) => {
         const list: ResponsibleSectionSpec[] = snap.docs.map((d) => {
           const x = d.data();
+          const secList = normalizeSectionNamesList(x.sectionNames);
           return {
             id: String(x.id || d.id),
             name: String(x.name || ''),
+            ...(secList.length > 0 ? { sectionNames: secList } : {}),
             active: x.active !== false,
             updatedAt: toIsoString(x.updatedAt),
           };
@@ -600,9 +626,11 @@ export function subscribeToWorkspaceBundle(
       (snap) => {
         const list: ProductionLineSpec[] = snap.docs.map((d) => {
           const x = d.data();
+          const secList = normalizeSectionNamesList(x.sectionNames);
           return {
             id: String(x.id || d.id),
             name: String(x.name || ''),
+            ...(secList.length > 0 ? { sectionNames: secList } : {}),
             active: x.active !== false,
             updatedAt: toIsoString(x.updatedAt),
           };
@@ -712,6 +740,7 @@ export function subscribeToWorkspaceBundle(
               email: String(x.email || ''),
               sectionName: String(x.sectionName || ''),
               active: x.active !== false,
+              ...(typeof x.lineEnabled === 'boolean' ? { lineEnabled: x.lineEnabled } : {}),
               updatedAt: toIsoString(x.updatedAt),
             };
           });
@@ -745,12 +774,14 @@ export async function saveModelToCloud(
   const id = sanitizeId(model.id, 'model');
   const path = `workspaces/${ws.workspaceId}/models/${id}`;
   const ref = doc(db, 'workspaces', ws.workspaceId, 'models', id);
+  const sectionNames = normalizeSectionNamesList(model.sectionNames);
   try {
     const existing = await getDoc(ref);
     if (existing.exists()) {
       await updateDoc(ref, {
         name: clampString(model.name, 120) || 'Unnamed Model',
         status: model.status === 'Discontinued' ? 'Discontinued' : 'Active',
+        sectionNames,
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -760,6 +791,7 @@ export async function saveModelToCloud(
         memberUids: normalizeMemberUids(ws.memberUids, ws.ownerId),
         name: clampString(model.name, 120) || 'Unnamed Model',
         status: model.status === 'Discontinued' ? 'Discontinued' : 'Active',
+        sectionNames,
         createdBy: sanitizeId(currentUid, 'uid'),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -781,6 +813,7 @@ export async function savePartToCloud(
   const compat = (part.compatibleModelIds || [])
     .map((mid) => sanitizeId(mid, 'model'))
     .slice(0, 200);
+  const sectionNames = normalizeSectionNamesList(part.sectionNames);
   try {
     const existing = await getDoc(ref);
     if (existing.exists()) {
@@ -788,6 +821,7 @@ export async function savePartToCloud(
         name: clampString(part.name, 120) || 'Unnamed Part',
         compatibleModelIds: compat,
         allowedDispositions: ['Rejected', 'Rework'],
+        sectionNames,
         active: part.active !== false,
         updatedAt: serverTimestamp(),
       });
@@ -799,6 +833,7 @@ export async function savePartToCloud(
         name: clampString(part.name, 120) || 'Unnamed Part',
         compatibleModelIds: compat,
         allowedDispositions: ['Rejected', 'Rework'],
+        sectionNames,
         active: part.active !== false,
         createdBy: sanitizeId(currentUid, 'uid'),
         createdAt: serverTimestamp(),
@@ -818,11 +853,13 @@ export async function saveSectionToCloud(
   const id = sanitizeId(section.id, 'sec');
   const path = `workspaces/${ws.workspaceId}/sections/${id}`;
   const ref = doc(db, 'workspaces', ws.workspaceId, 'sections', id);
+  const sectionNames = normalizeSectionNamesList(section.sectionNames);
   try {
     const existing = await getDoc(ref);
     if (existing.exists()) {
       await updateDoc(ref, {
         name: clampString(section.name, 120) || 'Section',
+        sectionNames,
         active: section.active !== false,
         updatedAt: serverTimestamp(),
       });
@@ -832,6 +869,7 @@ export async function saveSectionToCloud(
         workspaceOwnerId: ws.ownerId,
         memberUids: normalizeMemberUids(ws.memberUids, ws.ownerId),
         name: clampString(section.name, 120) || 'Section',
+        sectionNames,
         active: section.active !== false,
         createdBy: sanitizeId(currentUid, 'uid'),
         createdAt: serverTimestamp(),
@@ -851,11 +889,13 @@ export async function saveLineToCloud(
   const id = sanitizeId(line.id, 'line');
   const path = `workspaces/${ws.workspaceId}/lines/${id}`;
   const ref = doc(db, 'workspaces', ws.workspaceId, 'lines', id);
+  const sectionNames = normalizeSectionNamesList(line.sectionNames);
   try {
     const existing = await getDoc(ref);
     if (existing.exists()) {
       await updateDoc(ref, {
         name: clampString(line.name, 80) || 'AC Line',
+        sectionNames,
         active: line.active !== false,
         updatedAt: serverTimestamp(),
       });
@@ -865,6 +905,7 @@ export async function saveLineToCloud(
         workspaceOwnerId: ws.ownerId,
         memberUids: normalizeMemberUids(ws.memberUids, ws.ownerId),
         name: clampString(line.name, 80) || 'AC Line',
+        sectionNames,
         active: line.active !== false,
         createdBy: sanitizeId(currentUid, 'uid'),
         createdAt: serverTimestamp(),
@@ -1192,7 +1233,13 @@ export async function upsertOwnerWorkspaceLink(
 export async function createSectionAccountInCloud(
   ws: CloudWorkspaceDoc,
   ownerUid: string,
-  payload: { uid: string; username: string; email: string; sectionName: string }
+  payload: {
+    uid: string;
+    username: string;
+    email: string;
+    sectionName: string;
+    lineEnabled?: boolean;
+  }
 ): Promise<void> {
   const cleanMemberUid = sanitizeId(payload.uid, 'uid');
   const nextMembers = normalizeMemberUids([...ws.memberUids, cleanMemberUid], ws.ownerId);
@@ -1202,6 +1249,7 @@ export async function createSectionAccountInCloud(
   const cleanUsername = clampString(payload.username, 80) || 'section-user';
   const cleanSection = clampString(payload.sectionName, 120) || 'General';
   const cleanEmail = clampString(payload.email, 160);
+  const lineEnabled = payload.lineEnabled !== false;
 
   try {
     await setDoc(doc(db, 'workspaces', ws.workspaceId, 'sectionAccounts', cleanMemberUid), {
@@ -1212,6 +1260,7 @@ export async function createSectionAccountInCloud(
       email: cleanEmail,
       sectionName: cleanSection,
       active: true,
+      lineEnabled,
       createdBy: sanitizeId(ownerUid, 'uid'),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -1232,6 +1281,25 @@ export async function createSectionAccountInCloud(
     });
   } catch (error) {
     assertNotPermissionError(error, OperationType.WRITE, linkPath);
+  }
+}
+
+export async function updateSectionAccountsLineEnabledInCloud(
+  ws: CloudWorkspaceDoc,
+  accountIds: string[],
+  lineEnabled: boolean
+): Promise<void> {
+  for (const rawId of accountIds) {
+    const cleanId = sanitizeId(rawId, 'uid');
+    const accountPath = `workspaces/${ws.workspaceId}/sectionAccounts/${cleanId}`;
+    try {
+      await updateDoc(doc(db, 'workspaces', ws.workspaceId, 'sectionAccounts', cleanId), {
+        lineEnabled,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      assertNotPermissionError(error, OperationType.UPDATE, accountPath);
+    }
   }
 }
 

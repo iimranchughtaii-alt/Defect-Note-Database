@@ -40,6 +40,8 @@ import {
   ParetoItem,
 } from '../utils/summary';
 
+import type { SectionAccountSpec } from '../services/qcCloudSync';
+
 interface SummaryViewProps {
   models: ProductModel[];
   parts: PartSpec[];
@@ -47,13 +49,21 @@ interface SummaryViewProps {
   lines: ProductionLineSpec[];
   notes: DefectNote[];
   activeSection?: string;
+  sectionAccounts?: SectionAccountSpec[];
   savedSnapshots: SavedSummarySnapshot[];
   onSaveSnapshot: (snapshot: SavedSummarySnapshot) => void;
   onDeleteSnapshot: (id: string) => void;
   onNotify?: (title: string, message?: string, type?: 'success' | 'error') => void;
 }
 
-type ChartDimension = 'combined' | 'section' | 'line' | 'model' | 'part' | 'date';
+type ChartDimension =
+  | 'combined'
+  | 'section'
+  | 'entrySection'
+  | 'line'
+  | 'model'
+  | 'part'
+  | 'date';
 
 const DEFAULT_FILTER: SummaryFilter = {
   datePreset: 'all',
@@ -65,6 +75,7 @@ const DEFAULT_FILTER: SummaryFilter = {
   stage: 'ALL',
   disposition: 'ALL',
   responsibleSection: 'ALL',
+  entrySection: 'ALL',
 };
 
 interface CombinedChartPoint {
@@ -483,6 +494,7 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
   lines,
   notes,
   activeSection = '',
+  sectionAccounts = [],
   savedSnapshots,
   onSaveSnapshot,
   onDeleteSnapshot,
@@ -593,13 +605,15 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
     const source: ParetoItem[] =
       chartDimension === 'section'
         ? summary.sectionPareto
-        : chartDimension === 'line'
-          ? summary.linePareto
-          : chartDimension === 'model'
-            ? summary.modelPareto
-            : chartDimension === 'part'
-              ? summary.partPareto
-              : summary.dateTrend;
+        : chartDimension === 'entrySection'
+          ? summary.entrySectionPareto
+          : chartDimension === 'line'
+            ? summary.linePareto
+            : chartDimension === 'model'
+              ? summary.modelPareto
+              : chartDimension === 'part'
+                ? summary.partPareto
+                : summary.dateTrend;
 
     let running = 0;
     const totalAll = summary.totalAffectedUnits || 1;
@@ -672,6 +686,24 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
     return Array.from(s);
   }, [sections, notes]);
 
+  const { allEntrySections, hasUnassignedEntrySection } = useMemo(() => {
+    const s = new Set<string>();
+    let hasUnassigned = false;
+    for (const acc of sectionAccounts) {
+      const trimmed = acc.sectionName.trim();
+      if (trimmed) s.add(trimmed);
+    }
+    for (const n of notes) {
+      const trimmed = n.sectionName?.trim();
+      if (trimmed) s.add(trimmed);
+      else hasUnassigned = true;
+    }
+    return {
+      allEntrySections: Array.from(s).sort((a, b) => a.localeCompare(b)),
+      hasUnassignedEntrySection: hasUnassigned,
+    };
+  }, [sectionAccounts, notes]);
+
   const activeModelsCount = useMemo(
     () => models.filter((m) => m.status === 'Active').length,
     [models]
@@ -699,13 +731,20 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
     }
   };
 
+  const exportSectionLabel =
+    filter.entrySection &&
+    filter.entrySection !== 'ALL' &&
+    filter.entrySection !== 'Unassigned'
+      ? filter.entrySection
+      : activeSection;
+
   const handleExportExcel = async () => {
     const res = await exportSummaryToExcel(
       summary,
       models,
       parts,
       'royal-fan-qc-summary',
-      activeSection
+      exportSectionLabel
     );
     onNotify?.(
       res.ok ? 'Excel Exported' : 'Excel Export Failed',
@@ -720,7 +759,7 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
       models,
       parts,
       'qc-summary',
-      activeSection
+      exportSectionLabel
     );
     onNotify?.(
       res.ok ? 'CSV Exported' : 'CSV Export Failed',
@@ -1038,6 +1077,36 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
               ))}
             </select>
           </div>
+
+          <div>
+            <label
+              htmlFor="sum-entry-section"
+              className="block text-xs font-semibold text-slate-700"
+            >
+              Entry Section (User)
+            </label>
+            <select
+              id="sum-entry-section"
+              value={filter.entrySection ?? 'ALL'}
+              onChange={(e) =>
+                setFilter((prev) => ({
+                  ...prev,
+                  entrySection: e.target.value,
+                }))
+              }
+              className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+            >
+              <option value="ALL">All User Sections</option>
+              {allEntrySections.map((sec) => (
+                <option key={sec} value={sec}>
+                  {sec}
+                </option>
+              ))}
+              {hasUnassignedEntrySection && (
+                <option value="Unassigned">Unassigned</option>
+              )}
+            </select>
+          </div>
         </div>
 
         {filter.datePreset === 'custom' && (
@@ -1133,6 +1202,7 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
                 {(
                   [
                     { id: 'combined', label: 'Combined (Sec·Model·Part)' },
+                    { id: 'entrySection', label: 'By User Section' },
                     { id: 'section', label: 'By Section' },
                     { id: 'line', label: 'By Line' },
                     { id: 'model', label: 'By Model' },

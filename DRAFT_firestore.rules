@@ -38,6 +38,12 @@ service cloud.firestore {
         listVal[0].size() <= 128;
     }
 
+    function isValidSectionNameList(listVal) {
+      return listVal is list &&
+        listVal.size() <= 30 &&
+        (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() >= 1 && listVal[0].size() <= 120));
+    }
+
     function isWorkspaceMember(workspaceId) {
       return isSignedIn() &&
         exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
@@ -84,12 +90,13 @@ service cloud.firestore {
 
     function isValidProductModel(data) {
       return data.keys().hasAll(['id', 'workspaceOwnerId', 'memberUids', 'name', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'workspaceOwnerId', 'memberUids', 'name', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'workspaceOwnerId', 'memberUids', 'name', 'status', 'sectionNames', 'createdBy', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isValidId(data.workspaceOwnerId) &&
         isValidMemberList(data.memberUids) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.status in ['Active', 'Discontinued'] &&
+        (!('sectionNames' in data) || isValidSectionNameList(data.sectionNames)) &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -104,7 +111,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'workspaceOwnerId', 'memberUids', 'name',
           'compatibleModelIds', 'allowedDispositions', 'active',
-          'createdBy', 'createdAt', 'updatedAt'
+          'sectionNames', 'createdBy', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         isValidId(data.workspaceOwnerId) &&
@@ -115,6 +122,7 @@ service cloud.firestore {
         data.allowedDispositions is list && data.allowedDispositions.size() >= 1 && data.allowedDispositions.size() <= 2 &&
         data.allowedDispositions.hasOnly(['Rejected', 'Rework']) &&
         data.active is bool &&
+        (!('sectionNames' in data) || isValidSectionNameList(data.sectionNames)) &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -122,12 +130,13 @@ service cloud.firestore {
 
     function isValidSection(data) {
       return data.keys().hasAll(['id', 'workspaceOwnerId', 'memberUids', 'name', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'workspaceOwnerId', 'memberUids', 'name', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'workspaceOwnerId', 'memberUids', 'name', 'active', 'sectionNames', 'createdBy', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isValidId(data.workspaceOwnerId) &&
         isValidMemberList(data.memberUids) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.active is bool &&
+        (!('sectionNames' in data) || isValidSectionNameList(data.sectionNames)) &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -135,12 +144,13 @@ service cloud.firestore {
 
     function isValidLine(data) {
       return data.keys().hasAll(['id', 'workspaceOwnerId', 'memberUids', 'name', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'workspaceOwnerId', 'memberUids', 'name', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'workspaceOwnerId', 'memberUids', 'name', 'active', 'sectionNames', 'createdBy', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isValidId(data.workspaceOwnerId) &&
         isValidMemberList(data.memberUids) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
         data.active is bool &&
+        (!('sectionNames' in data) || isValidSectionNameList(data.sectionNames)) &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -238,7 +248,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'id', 'workspaceOwnerId', 'memberUids', 'username',
-          'email', 'sectionName', 'active', 'createdBy', 'createdAt', 'updatedAt'
+          'email', 'sectionName', 'active', 'lineEnabled', 'createdBy', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         isValidId(data.workspaceOwnerId) &&
@@ -247,6 +257,7 @@ service cloud.firestore {
         data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
         data.sectionName is string && data.sectionName.size() >= 1 && data.sectionName.size() <= 120 &&
         data.active is bool &&
+        (!('lineEnabled' in data) || data.lineEnabled is bool) &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -355,7 +366,7 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           isWorkspaceOwner(workspaceId) &&
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['sectionName', 'active', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['sectionName', 'active', 'lineEnabled', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
           );
 
@@ -390,7 +401,7 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           isWorkspaceMember(workspaceId) &&
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'sectionNames', 'updatedAt']) ||
             (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
           );
 
@@ -425,7 +436,7 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           isWorkspaceMember(workspaceId) &&
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'compatibleModelIds', 'allowedDispositions', 'active', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'compatibleModelIds', 'allowedDispositions', 'active', 'sectionNames', 'updatedAt']) ||
             (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
           );
 
@@ -460,7 +471,7 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           isWorkspaceMember(workspaceId) &&
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'active', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'active', 'sectionNames', 'updatedAt']) ||
             (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
           );
 
@@ -495,7 +506,7 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           isWorkspaceMember(workspaceId) &&
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'active', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'active', 'sectionNames', 'updatedAt']) ||
             (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
           );
 

@@ -104,6 +104,10 @@
           "type": "string",
           "enum": ["Active", "Discontinued"]
         },
+        "sectionNames": {
+          "type": "array",
+          "description": "Bounded list of department/section names this model applies to (empty = all sections)."
+        },
         "createdBy": {
           "type": "string",
           "minLength": 1,
@@ -164,6 +168,10 @@
         "active": {
           "type": "boolean"
         },
+        "sectionNames": {
+          "type": "array",
+          "description": "Bounded list of department/section names this part applies to (empty = all sections)."
+        },
         "createdBy": {
           "type": "string",
           "minLength": 1,
@@ -220,6 +228,10 @@
         "active": {
           "type": "boolean"
         },
+        "sectionNames": {
+          "type": "array",
+          "description": "Bounded list of login/department section names this responsible section applies to (empty = all sections)."
+        },
         "createdBy": {
           "type": "string",
           "minLength": 1,
@@ -273,6 +285,10 @@
         },
         "active": {
           "type": "boolean"
+        },
+        "sectionNames": {
+          "type": "array",
+          "description": "Bounded list of login/department section names this production line applies to (empty = all sections)."
         },
         "createdBy": {
           "type": "string",
@@ -562,6 +578,10 @@
         },
         "active": {
           "type": "boolean"
+        },
+        "lineEnabled": {
+          "type": "boolean",
+          "description": "Per-section override controlling whether the Production Line field is enabled for this login section."
         },
         "createdBy": {
           "type": "string",
