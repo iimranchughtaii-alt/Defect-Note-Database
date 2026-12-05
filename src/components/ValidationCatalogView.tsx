@@ -44,12 +44,17 @@ interface ValidationCatalogViewProps {
   userRole?: 'owner' | 'section';
   validationLockEnabled: boolean;
   validationPassword: string;
+  pinEnabled?: boolean;
+  editDeletePin?: string;
   isUnlocked: boolean;
   onUnlock: () => void;
   onLock: () => void;
   onSaveModel: (model: ProductModel) => void;
   onSavePart: (part: PartSpec) => void;
   onSaveSection: (section: ResponsibleSectionSpec) => void;
+  onDeleteModel?: (modelId: string) => void;
+  onDeletePart?: (partId: string) => void;
+  onDeleteSection?: (sectionId: string, alsoDeleteUserIds?: boolean) => Promise<void> | void;
 }
 
 type SubTab = 'models' | 'parts' | 'sections' | 'tester' | 'audit';
@@ -66,12 +71,17 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
   userRole,
   validationLockEnabled,
   validationPassword,
+  pinEnabled = true,
+  editDeletePin = '1234',
   isUnlocked,
   onUnlock,
   onLock,
   onSaveModel,
   onSavePart,
   onSaveSection,
+  onDeleteModel,
+  onDeletePart,
+  onDeleteSection,
 }) => {
   const isSectionUser = userRole === 'section';
   const lockedSectionName = activeSection.trim();
@@ -103,6 +113,25 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
   const [editingSection, setEditingSection] =
     useState<ResponsibleSectionSpec | null>(null);
   const [sectionFormError, setSectionFormError] = useState<string | null>(null);
+
+  const [deletingModelTarget, setDeletingModelTarget] = useState<ProductModel | null>(null);
+  const [deletingPartTarget, setDeletingPartTarget] = useState<PartSpec | null>(null);
+  const [deletingSectionTarget, setDeletingSectionTarget] = useState<ResponsibleSectionSpec | null>(null);
+  const [catalogDeletePin, setCatalogDeletePin] = useState('');
+  const [catalogDeleteError, setCatalogDeleteError] = useState<string | null>(null);
+  const [alsoDeleteSectionUsers, setAlsoDeleteSectionUsers] = useState(true);
+
+  const [modelModalTab, setModelModalTab] = useState<'details' | 'delete'>('details');
+  const [modelDeletePin, setModelDeletePin] = useState('');
+  const [modelDeleteError, setModelDeleteError] = useState<string | null>(null);
+
+  const [partModalTab, setPartModalTab] = useState<'details' | 'delete'>('details');
+  const [partDeletePin, setPartDeletePin] = useState('');
+  const [partDeleteError, setPartDeleteError] = useState<string | null>(null);
+
+  const [sectionModalTab, setSectionModalTab] = useState<'details' | 'delete'>('details');
+  const [sectionDeletePin, setSectionDeletePin] = useState('');
+  const [sectionDeleteError, setSectionDeleteError] = useState<string | null>(null);
 
   // Live Validation Tester
   const [testDate, setTestDate] = useState<string>(
@@ -331,6 +360,9 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
     if (isSectionUser) return;
     setModelFormError(null);
     setCustomModalSection('');
+    setModelModalTab('details');
+    setModelDeletePin('');
+    setModelDeleteError(null);
     setEditingModel({
       id: `mdl-${Date.now().toString().slice(-5)}`,
       name: '',
@@ -378,6 +410,9 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
     if (isSectionUser) return;
     setPartFormError(null);
     setCustomModalSection('');
+    setPartModalTab('details');
+    setPartDeletePin('');
+    setPartDeleteError(null);
     const preselectedSections = defaultNewSectionNames();
     setEditingPart({
       id: `prt-${Date.now().toString().slice(-5)}`,
@@ -434,6 +469,10 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
     if (isSectionUser) return;
     setSectionFormError(null);
     setCustomModalSection('');
+    setSectionModalTab('details');
+    setSectionDeletePin('');
+    setSectionDeleteError(null);
+    setAlsoDeleteSectionUsers(true);
     setEditingSection({
       id: `sec-${Date.now().toString().slice(-5)}`,
       name: '',
@@ -883,6 +922,9 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                         onClick={() => {
                           setModelFormError(null);
                           setCustomModalSection('');
+                          setModelModalTab('details');
+                          setModelDeletePin('');
+                          setModelDeleteError(null);
                           setEditingModel({
                             ...m,
                             sectionNames: normalizeSectionNames(m.sectionNames),
@@ -996,6 +1038,9 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                         onClick={() => {
                           setPartFormError(null);
                           setCustomModalSection('');
+                          setPartModalTab('details');
+                          setPartDeletePin('');
+                          setPartDeleteError(null);
                           setEditingPart({
                             ...p,
                             sectionNames: normalizeSectionNames(p.sectionNames),
@@ -1092,6 +1137,10 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                         onClick={() => {
                           setSectionFormError(null);
                           setCustomModalSection('');
+                          setSectionModalTab('details');
+                          setSectionDeletePin('');
+                          setSectionDeleteError(null);
+                          setAlsoDeleteSectionUsers(true);
                           setEditingSection({
                             ...sec,
                             sectionNames: normalizeSectionNames(sec.sectionNames),
@@ -1397,7 +1446,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
           aria-modal="true"
         >
           <form
-            onSubmit={handleSaveModelForm}
+            onSubmit={modelModalTab === 'delete' ? (e) => e.preventDefault() : handleSaveModelForm}
             className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-slate-200 bg-white p-5 sm:rounded-xl sm:p-6"
           >
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
@@ -1411,175 +1460,266 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
               </button>
             </div>
 
-            {modelFormError && (
+            {models.some((m) => m.id === editingModel.id) && (
+              <div className="mt-3 flex rounded-lg border border-slate-200 bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => setModelModalTab('details')}
+                  className={`flex-1 min-h-[36px] rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    modelModalTab === 'details' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Details
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModelModalTab('delete');
+                    setModelDeletePin('');
+                    setModelDeleteError(null);
+                  }}
+                  className={`flex-1 min-h-[36px] rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    modelModalTab === 'delete' ? 'bg-red-600 text-white shadow-xs' : 'text-slate-600 hover:text-red-700'
+                  }`}
+                >
+                  Delete Model
+                </button>
+              </div>
+            )}
+
+            {modelFormError && modelModalTab === 'details' && (
               <div className="mt-4 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
                 {modelFormError}
               </div>
             )}
 
-            <div className="mt-4 space-y-3.5">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700">
-                  Model Name
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={editingModel.name}
-                  onChange={(e) =>
-                    setEditingModel({ ...editingModel, name: e.target.value })
-                  }
-                  placeholder="Passion 56"
-                  className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700">
-                  Status
-                </label>
-                <select
-                  value={editingModel.status}
-                  onChange={(e) =>
-                    setEditingModel({
-                      ...editingModel,
-                      status: e.target.value as ModelStatus,
-                    })
-                  }
-                  className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
-                >
-                  <option value="Active">Active</option>
-                  <option value="Discontinued">Discontinued (Blocked)</option>
-                </select>
-              </div>
-
-              {/* Section Assignment for Model */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-slate-800">
-                    Section Assignment
-                  </span>
-                  <span className="text-[11px] font-medium text-slate-500">
-                    {normalizeSectionNames(editingModel.sectionNames).length === 0
-                      ? 'Shared (All Sections)'
-                      : `${normalizeSectionNames(editingModel.sectionNames).length} selected`}
-                  </span>
+            {modelModalTab === 'delete' ? (
+              <div className="mt-4 space-y-4">
+                <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs text-red-900 space-y-2">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <ShieldAlert className="h-4 w-4 text-red-700 shrink-0" />
+                    <span>Confirm Model Deletion</span>
+                  </div>
+                  <p>
+                    Are you sure you want to delete model <strong>{editingModel.name}</strong>? This action cannot be undone.
+                  </p>
                 </div>
 
-                <div className="grid grid-cols-2 gap-1.5">
+                {pinEnabled && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700">
+                      4-Digit Security PIN
+                    </label>
+                    <input
+                      type="password"
+                      maxLength={4}
+                      value={modelDeletePin}
+                      onChange={(e) => {
+                        setModelDeletePin(e.target.value);
+                        setModelDeleteError(null);
+                      }}
+                      placeholder="Enter 4-digit PIN..."
+                      className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 font-mono tracking-widest"
+                    />
+                    {modelDeleteError && (
+                      <p className="mt-1 text-xs text-red-700 font-medium">{modelDeleteError}</p>
+                    )}
+                  </div>
+                )}
+
+                <div className="mt-6 flex justify-end gap-2 border-t border-slate-200 pt-4">
                   <button
                     type="button"
-                    onClick={() => setEditingModel({ ...editingModel, sectionNames: [] })}
-                    className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                      normalizeSectionNames(editingModel.sectionNames).length === 0
-                        ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
-                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-                    }`}
+                    onClick={() => setEditingModel(null)}
+                    className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
-                    All Sections (Shared)
+                    Cancel
                   </button>
                   <button
                     type="button"
                     onClick={() => {
-                      const cur = normalizeSectionNames(editingModel.sectionNames);
-                      if (cur.length === 0) {
-                        const fallbackSec = availableSections[0] || activeSection.trim() || 'TQC';
-                        setEditingModel({ ...editingModel, sectionNames: [fallbackSec] });
+                      if (pinEnabled && modelDeletePin.trim() !== editDeletePin) {
+                        setModelDeleteError('Incorrect 4-digit PIN.');
+                        return;
                       }
+                      if (onDeleteModel) {
+                        onDeleteModel(editingModel.id);
+                      }
+                      setEditingModel(null);
                     }}
-                    className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                      normalizeSectionNames(editingModel.sectionNames).length > 0
-                        ? 'border-blue-700 bg-blue-700 text-white'
-                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-                    }`}
+                    className="min-h-[44px] rounded-lg bg-red-700 px-4 py-2 text-sm font-semibold text-white hover:bg-red-800 cursor-pointer"
                   >
-                    Specific Section(s)
+                    Delete Model
                   </button>
                 </div>
-
-                {(() => {
-                  const selectedSet = new Set(
-                    normalizeSectionNames(editingModel.sectionNames).map((s) => s.toLowerCase())
-                  );
-                  const chipList = Array.from(
-                    new Set([...availableSections, ...normalizeSectionNames(editingModel.sectionNames)])
-                  );
-                  return (
-                    <>
-                      {chipList.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pt-1">
-                          {chipList.map((sec) => {
-                            const active = selectedSet.has(sec.toLowerCase());
-                            return (
-                              <button
-                                key={sec}
-                                type="button"
-                                onClick={() => {
-                                  const cur = normalizeSectionNames(editingModel.sectionNames);
-                                  const next = active
-                                    ? cur.filter((x) => x.toLowerCase() !== sec.toLowerCase())
-                                    : [...cur, sec];
-                                  setEditingModel({ ...editingModel, sectionNames: next });
-                                }}
-                                className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
-                                  active
-                                    ? 'border-blue-700 bg-blue-50 text-blue-900'
-                                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
-                                }`}
-                              >
-                                {active ? '✓ ' : ''}
-                                {sec}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      <div className="flex items-center gap-1.5 pt-1">
-                        <input
-                          type="text"
-                          value={customModalSection}
-                          onChange={(e) => setCustomModalSection(e.target.value)}
-                          placeholder="Add section name (e.g. Winding)..."
-                          className="min-h-[36px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const clean = customModalSection.trim();
-                            if (!clean) return;
-                            const cur = normalizeSectionNames(editingModel.sectionNames);
-                            setEditingModel({
-                              ...editingModel,
-                              sectionNames: normalizeSectionNames([...cur, clean]),
-                            });
-                            setCustomModalSection('');
-                          }}
-                          className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
-                        >
-                          Add
-                        </button>
-                      </div>
-                    </>
-                  );
-                })()}
               </div>
-            </div>
+            ) : (
+              <>
+                <div className="mt-4 space-y-3.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Model Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={editingModel.name}
+                      onChange={(e) =>
+                        setEditingModel({ ...editingModel, name: e.target.value })
+                      }
+                      placeholder="Passion 56"
+                      className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Status
+                    </label>
+                    <select
+                      value={editingModel.status}
+                      onChange={(e) =>
+                        setEditingModel({
+                          ...editingModel,
+                          status: e.target.value as ModelStatus,
+                        })
+                      }
+                      className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                    >
+                      <option value="Active">Active</option>
+                      <option value="Discontinued">Discontinued (Blocked)</option>
+                    </select>
+                  </div>
 
-            <div className="mt-6 flex justify-end gap-2 border-t border-slate-200 pt-4">
-              <button
-                type="button"
-                onClick={() => setEditingModel(null)}
-                className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="min-h-[44px] rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 cursor-pointer"
-              >
-                Save Model
-              </button>
-            </div>
+                  {/* Section Assignment for Model */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-800">
+                        Section Assignment
+                      </span>
+                      <span className="text-[11px] font-medium text-slate-500">
+                        {normalizeSectionNames(editingModel.sectionNames).length === 0
+                          ? 'Shared (All Sections)'
+                          : `${normalizeSectionNames(editingModel.sectionNames).length} selected`}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setEditingModel({ ...editingModel, sectionNames: [] })}
+                        className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                          normalizeSectionNames(editingModel.sectionNames).length === 0
+                            ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        All Sections (Shared)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cur = normalizeSectionNames(editingModel.sectionNames);
+                          if (cur.length === 0) {
+                            const fallbackSec = availableSections[0] || activeSection.trim() || 'TQC';
+                            setEditingModel({ ...editingModel, sectionNames: [fallbackSec] });
+                          }
+                        }}
+                        className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                          normalizeSectionNames(editingModel.sectionNames).length > 0
+                            ? 'border-blue-700 bg-blue-700 text-white'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        Specific Section(s)
+                      </button>
+                    </div>
+
+                    {(() => {
+                      const selectedSet = new Set(
+                        normalizeSectionNames(editingModel.sectionNames).map((s) => s.toLowerCase())
+                      );
+                      const chipList = Array.from(
+                        new Set([...availableSections, ...normalizeSectionNames(editingModel.sectionNames)])
+                      );
+                      return (
+                        <>
+                          {chipList.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-1">
+                              {chipList.map((sec) => {
+                                const active = selectedSet.has(sec.toLowerCase());
+                                return (
+                                  <button
+                                    key={sec}
+                                    type="button"
+                                    onClick={() => {
+                                      const cur = normalizeSectionNames(editingModel.sectionNames);
+                                      const next = active
+                                        ? cur.filter((x) => x.toLowerCase() !== sec.toLowerCase())
+                                        : [...cur, sec];
+                                      setEditingModel({ ...editingModel, sectionNames: next });
+                                    }}
+                                    className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                                      active
+                                        ? 'border-blue-700 bg-blue-50 text-blue-900'
+                                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    {active ? '✓ ' : ''}
+                                    {sec}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          <div className="flex items-center gap-1.5 pt-1">
+                            <input
+                              type="text"
+                              value={customModalSection}
+                              onChange={(e) => setCustomModalSection(e.target.value)}
+                              placeholder="Add section name (e.g. Winding)..."
+                              className="min-h-[36px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const clean = customModalSection.trim();
+                                if (!clean) return;
+                                const cur = normalizeSectionNames(editingModel.sectionNames);
+                                setEditingModel({
+                                  ...editingModel,
+                                  sectionNames: normalizeSectionNames([...cur, clean]),
+                                });
+                                setCustomModalSection('');
+                              }}
+                              className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
+                            >
+                              Add
+                            </button>
+                          </div>
+                        </>
+                      );
+                    })()}
+                  </div>
+                </div>
+
+                <div className="mt-6 flex justify-end gap-2 border-t border-slate-200 pt-4">
+                  <button
+                    type="button"
+                    onClick={() => setEditingModel(null)}
+                    className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="min-h-[44px] rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 cursor-pointer"
+                  >
+                    Save Model
+                  </button>
+                </div>
+              </>
+            )}
           </form>
         </div>
       )}

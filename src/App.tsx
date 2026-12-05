@@ -53,6 +53,7 @@ import { isLineEnabledForSection, sectionsOverlap } from './utils/validation';
 import {
   FIREBASE_AUTH_CONSOLE_URL,
   SECTION_EMAIL_DOMAIN,
+  LEGACY_SECTION_EMAIL_DOMAIN,
   SUPER_ADMIN_EMAIL,
   SUPER_ADMIN_USERNAME,
   auth,
@@ -428,7 +429,8 @@ export function App() {
         if (!link) {
           const emailLower = (firebaseUser.email || '').trim().toLowerCase();
           const isProvisionedSectionEmail =
-            emailLower.endsWith(`@${SECTION_EMAIL_DOMAIN}`) &&
+            (emailLower.endsWith(`@${SECTION_EMAIL_DOMAIN}`) ||
+             emailLower.endsWith(`@${LEGACY_SECTION_EMAIL_DOMAIN}`)) &&
             emailLower !== SUPER_ADMIN_EMAIL;
           if (isProvisionedSectionEmail) {
             const ownExistingWs = await verifyWorkspaceMembership(
@@ -1084,6 +1086,42 @@ export function App() {
       if (msg.startsWith('{') && msg.includes('"operationType"')) {
         setCloudFatalError(err instanceof Error ? err : new Error(msg));
       }
+    } finally {
+      setCloudConnecting(false);
+    }
+  };
+
+  const handleDeleteAllSectionAccounts = async (): Promise<void> => {
+    if (!cloudUser || !cloudWorkspace || cloudWorkspace.ownerId !== cloudUser.uid) {
+      notify('Owner Required', 'Only Main Office Admin can remove user logins.', 'error');
+      return;
+    }
+    const accountsToDelete = sectionAccounts.filter(
+      (a) => a.id !== cloudUser.uid
+    );
+    if (accountsToDelete.length === 0) {
+      notify('No Users Found', 'No subordinate user accounts to delete.', 'success');
+      return;
+    }
+    setCloudConnecting(true);
+    try {
+      for (const acc of accountsToDelete) {
+        try {
+          await deleteSectionAuthAccount(acc.email || acc.username, acc.accessPassword);
+        } catch {}
+        await deleteSectionAccountFromCloud(cloudWorkspace, cloudUser.uid, acc.id);
+      }
+      setSectionAccounts((prev) =>
+        prev.filter((a) => a.id === cloudUser.uid)
+      );
+      notify(
+        'All Users Deleted',
+        `Successfully removed ${accountsToDelete.length} subordinate user accounts (excluding super user).`,
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      notify('Deletion Error', msg, 'error');
     } finally {
       setCloudConnecting(false);
     }
@@ -2445,6 +2483,7 @@ export function App() {
                 onDeleteSection={handleDeleteSection}
                 onUpdateSectionAccountsLineEnabled={handleUpdateSectionAccountsLineEnabled}
                 onDeleteSectionAccount={handleDeleteSectionAccount}
+                onDeleteAllSectionAccounts={handleDeleteAllSectionAccounts}
                 onCloudSignOut={handleCloudSignOut}
                 onConnectWorkspace={handleConnectWorkspace}
                 onUseOwnWorkspace={handleUseOwnWorkspace}

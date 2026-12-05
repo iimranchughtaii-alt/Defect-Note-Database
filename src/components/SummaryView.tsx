@@ -52,6 +52,7 @@ interface SummaryViewProps {
   notes: DefectNote[];
   activeSection?: string;
   isSectionLocked?: boolean;
+  lineEnabled?: boolean;
   sectionAccounts?: SectionAccountSpec[];
   savedSnapshots: SavedSummarySnapshot[];
   onSaveSnapshot: (snapshot: SavedSummarySnapshot) => void;

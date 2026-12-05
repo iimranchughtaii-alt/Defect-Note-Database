@@ -105,6 +105,7 @@ interface SettingsViewProps {
     lineEnabled: boolean
   ) => Promise<void>;
   onDeleteSectionAccount: (accountId: string) => Promise<void>;
+  onDeleteAllSectionAccounts?: () => Promise<void> | void;
   onCloudSignOut: () => Promise<void>;
   onConnectWorkspace: (targetWorkspaceId: string) => Promise<boolean>;
   onUseOwnWorkspace: () => Promise<void>;
@@ -142,6 +143,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDeleteSection,
   onUpdateSectionAccountsLineEnabled,
   onDeleteSectionAccount,
+  onDeleteAllSectionAccounts,
   onCloudSignOut,
   onConnectWorkspace,
   onUseOwnWorkspace,
@@ -159,6 +161,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [deletingSectionTarget, setDeletingSectionTarget] = useState<string | null>(null);
   const [deleteSectionPin, setDeleteSectionPin] = useState('');
   const [deleteSectionError, setDeleteSectionError] = useState<string | null>(null);
+  const [showDeleteAllUsersModal, setShowDeleteAllUsersModal] = useState(false);
+  const [deleteAllUsersPin, setDeleteAllUsersPin] = useState('');
+  const [deleteAllUsersError, setDeleteAllUsersError] = useState<string | null>(null);
 
   // Create Section Modal state
   const [createSecName, setCreateSecName] = useState('');
@@ -925,6 +930,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {cloudUser && sectionAccounts.filter(a => a.id !== cloudUser.uid).length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteAllUsersPin('');
+                  setDeleteAllUsersError(null);
+                  setShowDeleteAllUsersModal(true);
+                }}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Delete All Users (Exclude Super User)</span>
+              </button>
+            )}
             <div className="flex items-center gap-1.5">
               <label
                 htmlFor="active-section-selector"
@@ -3104,6 +3123,85 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {showDeleteAllUsersModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4" role="dialog" aria-modal="true">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <h3 className="text-base font-bold text-red-700">Delete All Subordinate Users</h3>
+              <button
+                type="button"
+                onClick={() => setShowDeleteAllUsersModal(false)}
+                className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs text-red-900 space-y-2">
+              <p>
+                Are you sure you want to delete <strong>all subordinate user accounts</strong> from Firebase Auth &amp; Cloud database?
+              </p>
+              <p className="font-semibold">
+                Your Super User (Main Office Admin) account will remain safe and unaffected.
+              </p>
+            </div>
+
+            {deleteAllUsersError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+                {deleteAllUsersError}
+              </div>
+            )}
+
+            {security.pinEnabled && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">
+                  4-Digit Security PIN *
+                </label>
+                <input
+                  type="password"
+                  maxLength={4}
+                  value={deleteAllUsersPin}
+                  onChange={(e) => {
+                    setDeleteAllUsersPin(e.target.value.replace(/\D/g, '').slice(0, 4));
+                    setDeleteAllUsersError(null);
+                  }}
+                  placeholder="••••"
+                  className="mt-1 min-h-[46px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-center font-mono text-lg tracking-[0.5em] text-slate-900"
+                />
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
+              <button
+                type="button"
+                onClick={() => setShowDeleteAllUsersModal(false)}
+                className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={cloudConnecting}
+                onClick={async () => {
+                  if (security.pinEnabled && deleteAllUsersPin.trim() !== security.editDeletePin) {
+                    setDeleteAllUsersError('Incorrect 4-digit PIN.');
+                    return;
+                  }
+                  if (onDeleteAllSectionAccounts) {
+                    await onDeleteAllSectionAccounts();
+                  }
+                  setShowDeleteAllUsersModal(false);
+                }}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-red-700 px-5 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-50 cursor-pointer"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span>{cloudConnecting ? 'Deleting...' : 'Confirm Delete All Users'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

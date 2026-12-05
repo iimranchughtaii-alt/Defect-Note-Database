@@ -24,7 +24,8 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 
-export const SECTION_EMAIL_DOMAIN = 'royalfanqc.com';
+export const SECTION_EMAIL_DOMAIN = 'qc.royalfanqc.com';
+export const LEGACY_SECTION_EMAIL_DOMAIN = 'royalfanqc.com';
 export const FIREBASE_AUTH_CONSOLE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`;
 
 export function normalizeLoginToEmail(usernameOrEmail: string): string {
@@ -39,6 +40,9 @@ export function formatUsernameDisplay(emailOrUsername: string): string {
   const trimmed = emailOrUsername.trim();
   if (trimmed.toLowerCase().endsWith(`@${SECTION_EMAIL_DOMAIN}`)) {
     return trimmed.slice(0, -(SECTION_EMAIL_DOMAIN.length + 1));
+  }
+  if (trimmed.toLowerCase().endsWith(`@${LEGACY_SECTION_EMAIL_DOMAIN}`)) {
+    return trimmed.slice(0, -(LEGACY_SECTION_EMAIL_DOMAIN.length + 1));
   }
   return trimmed;
 }
@@ -148,6 +152,18 @@ export async function signInWithUsernamePassword(
           throw err;
         }
         throw createErr;
+      }
+    }
+    if (!usernameOrEmail.includes('@')) {
+      const slug = usernameOrEmail.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '-').replace(/^-+|-+$/g, '');
+      const legacyEmail = `${slug}@${LEGACY_SECTION_EMAIL_DOMAIN}`;
+      if (legacyEmail !== email) {
+        try {
+          const legacyResult = await signInWithEmailAndPassword(auth, legacyEmail, password);
+          return legacyResult.user;
+        } catch {
+          // Ignore legacy fallback error
+        }
       }
     }
     throw err;
@@ -317,6 +333,19 @@ export async function deleteSectionAuthAccount(
     await deleteUser(cred.user);
     return true;
   } catch {
+    if (!usernameOrEmail.includes('@')) {
+      const slug = usernameOrEmail.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '-').replace(/^-+|-+$/g, '');
+      const legacyEmail = `${slug}@${LEGACY_SECTION_EMAIL_DOMAIN}`;
+      if (legacyEmail !== email) {
+        try {
+          const credLegacy = await signInWithEmailAndPassword(secondaryAuth, legacyEmail, cleanPass);
+          await deleteUser(credLegacy.user);
+          return true;
+        } catch {
+          // Ignore
+        }
+      }
+    }
     return false;
   } finally {
     try {
