@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronRight,
   ClipboardCheck,
+  Clock,
   FileSpreadsheet,
   Filter,
   Minus,
@@ -11,12 +12,16 @@ import {
   Plus,
   RotateCcw,
   Search,
+  ShieldCheck,
   Sparkles,
   Trash2,
   X,
   XCircle,
 } from 'lucide-react';
 import {
+  ChangeRequestProposedNote,
+  ChangeRequestSpec,
+  ChangeRequestType,
   DefectNote,
   DispositionType,
   PartSpec,
@@ -46,10 +51,21 @@ interface DefectNotesViewProps {
   isSectionLocked?: boolean;
   sectionAccounts?: SectionAccountSpec[];
   security: SecuritySettings;
+  currentUserUid?: string;
+  currentInspectorName?: string;
+  changeRequests?: ChangeRequestSpec[];
   onAddNote: (note: DefectNote) => void;
   onUpdateNote: (id: string, patch: Partial<DefectNote>) => void;
   onDeleteNote: (id: string) => void;
   onDeleteNotes: (ids: string[]) => void;
+  onSubmitChangeRequest?: (payload: {
+    noteId: string;
+    requestType: ChangeRequestType;
+    reason: string;
+    proposedNote?: ChangeRequestProposedNote;
+  }) => Promise<string | null>;
+  onApproveChangeRequest?: (requestId: string) => Promise<void>;
+  onRejectChangeRequest?: (requestId: string, reviewNote?: string) => Promise<void>;
   onNotify?: (title: string, message?: string, type?: 'success' | 'error') => void;
 }
 
@@ -70,10 +86,16 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   isSectionLocked = false,
   sectionAccounts = [],
   security,
+  currentUserUid,
+  currentInspectorName = '',
+  changeRequests = [],
   onAddNote,
   onUpdateNote,
   onDeleteNote,
   onDeleteNotes,
+  onSubmitChangeRequest,
+  onApproveChangeRequest,
+  onRejectChangeRequest,
   onNotify,
 }) => {
   const [defectCode, setDefectCode] = useState<string>(nextDefectCode);
@@ -126,6 +148,16 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   const [editReason, setEditReason] = useState('');
   const [editSection, setEditSection] = useState<string>('');
   const [editValidationError, setEditValidationError] = useState<string | null>(null);
+  const [requestReason, setRequestReason] = useState('');
+  const [requestSubmitting, setRequestSubmitting] = useState(false);
+
+  // Floor User Delete Request modal state
+  const [deleteRequestNote, setDeleteRequestNote] = useState<DefectNote | null>(null);
+  const [deleteRequestReason, setDeleteRequestReason] = useState('');
+  const [deleteRequestError, setDeleteRequestError] = useState<string | null>(null);
+
+  // Admin approval processing state
+  const [processingRequestId, setProcessingRequestId] = useState<string | null>(null);
 
   // Delete Old Entries modal state
   const [showDeleteOldModal, setShowDeleteOldModal] = useState(false);
@@ -589,6 +621,9 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
             n.stage ?? 'Before',
             n.disposition,
             n.dispositionReason,
+            n.enteredByInspector ?? '',
+            n.enteredByUsername ?? '',
+            n.revisedByInspector ?? '',
             m?.name ?? '',
             p?.name ?? '',
           ]
@@ -697,6 +732,30 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     );
   };
 
+  const pendingRequests = useMemo(
+    () => changeRequests.filter((r) => r.status === 'pending'),
+    [changeRequests]
+  );
+
+  const pendingRequestByNoteId = useMemo(() => {
+    const map = new Map<string, ChangeRequestSpec>();
+    for (const r of pendingRequests) {
+      if (!map.has(r.noteId)) {
+        map.set(r.noteId, r);
+      }
+    }
+    return map;
+  }, [pendingRequests]);
+
+  const myChangeRequests = useMemo(() => {
+    if (!isSectionLocked) return [];
+    return changeRequests
+      .filter((r) => !currentUserUid || r.requestedByUid === currentUserUid)
+      .slice(0, 10);
+  }, [changeRequests, isSectionLocked, currentUserUid]);
+
+  const noteMap = useMemo(() => new Map(notes.map((n) => [n.id, n])), [notes]);
+
   const openNoteDetail = (note: DefectNote) => {
     setSelectedNote(note);
     setEditDefectCode(note.defectCode ?? '');
@@ -711,12 +770,30 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     setEditReason(note.dispositionReason);
     setEditSection(note.responsibleSection);
     setEditValidationError(null);
+    setRequestReason('');
   };
 
   const requestProtectedAction = (
     type: 'edit' | 'delete' | 'deleteOld',
     note?: DefectNote
   ) => {
+    if (isSectionLocked) {
+      if (type === 'deleteOld') {
+        onNotify?.('Admin Only', 'Only Admin can delete old entries.', 'error');
+        return;
+      }
+      if (type === 'edit' && note) {
+        openNoteDetail(note);
+        return;
+      }
+      if (type === 'delete' && note) {
+        setDeleteRequestReason('');
+        setDeleteRequestError(null);
+        setDeleteRequestNote(note);
+        return;
+      }
+      return;
+    }
     setPinInput('');
     setPinError(null);
     setPendingAction({ type, note });
@@ -819,14 +896,17 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     }
   };
 
-  const handleSaveDetail = () => {
+  const handleSaveDetail = async () => {
     if (!selectedNote) return;
     const normalizedEditCode = editDefectCode.trim();
+    const resolvedSectionName = isSectionLocked
+      ? activeSection.trim() || editSectionName.trim()
+      : editSectionName.trim();
     const result = validateDefectEntry(
       {
         defectCode: normalizedEditCode,
         inspectionDate: editDate,
-        ...(editSectionName.trim() ? { entrySection: editSectionName.trim() } : {}),
+        ...(resolvedSectionName ? { entrySection: resolvedSectionName } : {}),
         ...(editLineEnabled ? { line: editLine } : {}),
         modelId: editModelId,
         partId: editPartId,
@@ -846,10 +926,53 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       setEditValidationError(result.issues[0]?.message ?? 'Please fix validation errors.');
       return;
     }
+
+    if (isSectionLocked) {
+      if (requestReason.trim().length < 2) {
+        setEditValidationError('Enter a reason for this Edit Request (minimum 2 characters).');
+        return;
+      }
+      if (!onSubmitChangeRequest) {
+        setEditValidationError('Edit request handler is unavailable.');
+        return;
+      }
+      setRequestSubmitting(true);
+      try {
+        const err = await onSubmitChangeRequest({
+          noteId: selectedNote.id,
+          requestType: 'edit',
+          reason: requestReason.trim(),
+          proposedNote: {
+            defectCode: normalizedEditCode,
+            inspectionDate: editDate,
+            sectionName: resolvedSectionName,
+            line: editLineEnabled ? editLine.trim() : '',
+            modelId: editModelId,
+            partId: editPartId,
+            stage: editStage,
+            disposition: editDisposition,
+            affectedQty: Number(editQty),
+            dispositionReason: editReason.trim(),
+            responsibleSection: editSection.trim(),
+          },
+        });
+        if (err) {
+          setEditValidationError(err);
+          return;
+        }
+        setSelectedNote(null);
+        setEditValidationError(null);
+        setRequestReason('');
+      } finally {
+        setRequestSubmitting(false);
+      }
+      return;
+    }
+
     onUpdateNote(selectedNote.id, {
       defectCode: normalizedEditCode || undefined,
       inspectionDate: editDate,
-      sectionName: editSectionName.trim(),
+      sectionName: resolvedSectionName,
       ...(editLineEnabled ? { line: editLine.trim() } : {}),
       modelId: editModelId,
       partId: editPartId,
@@ -868,6 +991,36 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     );
     setSelectedNote(null);
     setEditValidationError(null);
+  };
+
+  const handleSubmitDeleteRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteRequestNote) return;
+    if (deleteRequestReason.trim().length < 2) {
+      setDeleteRequestError('Enter a reason for this Delete Request (minimum 2 characters).');
+      return;
+    }
+    if (!onSubmitChangeRequest) {
+      setDeleteRequestError('Delete request handler is unavailable.');
+      return;
+    }
+    setRequestSubmitting(true);
+    try {
+      const err = await onSubmitChangeRequest({
+        noteId: deleteRequestNote.id,
+        requestType: 'delete',
+        reason: deleteRequestReason.trim(),
+      });
+      if (err) {
+        setDeleteRequestError(err);
+        return;
+      }
+      setDeleteRequestNote(null);
+      setDeleteRequestReason('');
+      setDeleteRequestError(null);
+    } finally {
+      setRequestSubmitting(false);
+    }
   };
 
   const oldEntriesMatchingDate = useMemo(
@@ -927,6 +1080,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               <th className="px-4 py-3 text-right">Qty</th>
               <th className="px-4 py-3">Defect</th>
               <th className="px-4 py-3">Responsible Section</th>
+              <th className="px-4 py-3">Entered By</th>
               <th className="px-4 py-3 text-right">Actions</th>
             </tr>
           </thead>
@@ -935,6 +1089,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               const m = modelMap.get(n.modelId);
               const p = partMap.get(n.partId);
               const displaySectionName = n.sectionName?.trim() || 'Unassigned';
+              const enteredByLabel = n.enteredByInspector?.trim() || n.enteredByUsername?.trim() || '—';
+              const pendingReq = pendingRequestByNoteId.get(n.id);
               return (
                 <tr
                   key={n.id}
@@ -978,6 +1134,22 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   <td className="px-4 py-3 align-top text-xs font-medium text-slate-900">
                     {n.responsibleSection}
                   </td>
+                  <td className="px-4 py-3 align-top text-xs whitespace-nowrap">
+                    <div className="font-semibold text-slate-800">{enteredByLabel}</div>
+                    {n.revisedByInspector && (
+                      <div className="mt-0.5 text-[11px] font-medium text-amber-700">
+                        Rev: {n.revisedByInspector}
+                      </div>
+                    )}
+                    {pendingReq && (
+                      <div className="mt-0.5 inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                        <Clock className="h-2.5 w-2.5" />
+                        <span>
+                          {pendingReq.requestType === 'edit' ? 'Edit Pending' : 'Delete Pending'}
+                        </span>
+                      </div>
+                    )}
+                  </td>
                   <td className="px-4 py-2 align-top text-right whitespace-nowrap">
                     <div className="inline-flex items-center justify-end gap-1.5">
                       <button
@@ -986,11 +1158,11 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                           e.stopPropagation();
                           requestProtectedAction('edit', n);
                         }}
-                        aria-label="Edit entry"
+                        aria-label={isSectionLocked ? 'Request edit' : 'Edit entry'}
                         className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
                       >
                         <Pencil className="h-3.5 w-3.5" />
-                        <span>Edit</span>
+                        <span>{isSectionLocked ? 'Req Edit' : 'Edit'}</span>
                       </button>
                       <button
                         type="button"
@@ -998,11 +1170,11 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                           e.stopPropagation();
                           requestProtectedAction('delete', n);
                         }}
-                        aria-label="Delete entry"
+                        aria-label={isSectionLocked ? 'Request delete' : 'Delete entry'}
                         className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
-                        <span>Delete</span>
+                        <span>{isSectionLocked ? 'Req Del' : 'Delete'}</span>
                       </button>
                     </div>
                   </td>
@@ -1019,6 +1191,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
           const m = modelMap.get(n.modelId);
           const p = partMap.get(n.partId);
           const displaySectionName = n.sectionName?.trim() || 'Unassigned';
+          const enteredByLabel = n.enteredByInspector?.trim() || n.enteredByUsername?.trim() || '—';
+          const pendingReq = pendingRequestByNoteId.get(n.id);
           return (
             <div
               key={n.id}
@@ -1063,6 +1237,24 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               <p className="mt-1.5 text-sm font-medium text-slate-900">
                 {n.dispositionReason}
               </p>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+                <span>
+                  Entered By: <strong className="text-slate-800">{enteredByLabel}</strong>
+                </span>
+                {n.revisedByInspector && (
+                  <span className="font-medium text-amber-700">
+                    · Rev By: {n.revisedByInspector}
+                  </span>
+                )}
+                {pendingReq && (
+                  <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                    <Clock className="h-2.5 w-2.5" />
+                    <span>
+                      {pendingReq.requestType === 'edit' ? 'Edit Pending' : 'Delete Pending'}
+                    </span>
+                  </span>
+                )}
+              </div>
               <div className="mt-2.5 flex items-center justify-between gap-2">
                 <span className="text-xs font-medium text-slate-600">
                   {n.responsibleSection}
@@ -1074,7 +1266,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
                   >
                     <Pencil className="h-3.5 w-3.5" />
-                    <span>Edit</span>
+                    <span>{isSectionLocked ? 'Request Edit' : 'Edit'}</span>
                   </button>
                   <button
                     type="button"
@@ -1082,7 +1274,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    <span>Delete</span>
+                    <span>{isSectionLocked ? 'Request Del' : 'Delete'}</span>
                   </button>
                 </div>
               </div>
@@ -1155,6 +1347,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   {activeSection
                     ? `Department: ${activeSection}`
                     : 'Fast shop-floor defect recording'}
+                  {currentInspectorName ? ` · Inspector: ${currentInspectorName}` : ''}
                   <span aria-hidden="true"> · </span>
                   <span className="tabular-nums font-medium text-slate-700">
                     {validation.isValid
@@ -1824,17 +2017,192 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   <FileSpreadsheet className="h-4 w-4 text-emerald-700" />
                   <span>Excel (.xlsx)</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => requestProtectedAction('deleteOld')}
-                  disabled={notes.length === 0}
-                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Trash2 className="h-4 w-4 text-red-600" />
-                  <span>Delete Old</span>
-                </button>
+                {!isSectionLocked && (
+                  <button
+                    type="button"
+                    onClick={() => requestProtectedAction('deleteOld')}
+                    disabled={notes.length === 0}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Trash2 className="h-4 w-4 text-red-600" />
+                    <span>Delete Old</span>
+                  </button>
+                )}
               </div>
             </div>
+
+            {/* ADMIN APPROVAL QUEUE FOR FLOOR USER EDIT / DELETE REQUESTS */}
+            {!isSectionLocked && pendingRequests.length > 0 && (
+              <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50/70 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-amber-950">
+                    <ShieldCheck className="h-4 w-4 text-amber-700" />
+                    <span>
+                      Pending Floor User Edit / Delete Approvals ({pendingRequests.length})
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-medium text-amber-900">
+                    Review &amp; Approve to apply changes
+                  </span>
+                </div>
+
+                <div className="space-y-2.5">
+                  {pendingRequests.map((req) => {
+                    const target = noteMap.get(req.noteId);
+                    const targetModelName = target
+                      ? modelMap.get(target.modelId)?.name ?? target.modelId
+                      : 'Deleted/Missing';
+                    const targetPartName = target
+                      ? partMap.get(target.partId)?.name ?? target.partId
+                      : '';
+                    const proposedModelName = req.proposedNote
+                      ? modelMap.get(req.proposedNote.modelId)?.name ?? req.proposedNote.modelId
+                      : '';
+                    const proposedPartName = req.proposedNote
+                      ? partMap.get(req.proposedNote.partId)?.name ?? req.proposedNote.partId
+                      : '';
+                    const isBusy = processingRequestId === req.id;
+
+                    return (
+                      <div
+                        key={req.id}
+                        className="rounded-lg border border-amber-200 bg-white p-3.5 text-xs space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`rounded px-2 py-0.5 text-[11px] font-bold uppercase ${
+                                req.requestType === 'delete'
+                                  ? 'bg-red-100 text-red-800'
+                                  : 'bg-blue-100 text-blue-800'
+                              }`}
+                            >
+                              {req.requestType === 'delete' ? 'Delete Request' : 'Edit Request'}
+                            </span>
+                            <span className="font-semibold text-slate-900">
+                              {req.requestedByInspector}
+                            </span>
+                            <span className="font-mono text-slate-500">
+                              (@{req.requestedByUsername})
+                            </span>
+                            {req.sectionName && (
+                              <span className="rounded bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
+                                {req.sectionName}
+                              </span>
+                            )}
+                          </div>
+                          <span className="font-mono text-[11px] text-slate-400">
+                            {req.createdAt.slice(0, 16).replace('T', ' ')}
+                          </span>
+                        </div>
+
+                        {target && (
+                          <div className="rounded bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-700">
+                            <strong className="text-slate-900">Current Entry:</strong>{' '}
+                            {target.defectCode ? `#${target.defectCode} · ` : ''}
+                            {target.inspectionDate} · {targetModelName} · {targetPartName} ·{' '}
+                            {target.disposition} ({target.affectedQty}) · {target.responsibleSection}
+                            {target.enteredByInspector
+                              ? ` · Entered By: ${target.enteredByInspector}`
+                              : ''}
+                          </div>
+                        )}
+
+                        {req.requestType === 'edit' && req.proposedNote && (
+                          <div className="rounded border border-blue-200 bg-blue-50/60 px-2.5 py-1.5 text-[11px] text-blue-950">
+                            <strong>Proposed Update:</strong>{' '}
+                            {req.proposedNote.defectCode ? `#${req.proposedNote.defectCode} · ` : ''}
+                            {req.proposedNote.inspectionDate} · {proposedModelName} · {proposedPartName} ·{' '}
+                            {req.proposedNote.stage} · {req.proposedNote.disposition} (
+                            {req.proposedNote.affectedQty}) · {req.proposedNote.responsibleSection} ·{' '}
+                            &ldquo;{req.proposedNote.dispositionReason}&rdquo;
+                          </div>
+                        )}
+
+                        <div className="text-[11px] text-slate-700">
+                          <strong>Reason:</strong> {req.reason}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              if (!onRejectChangeRequest) return;
+                              setProcessingRequestId(req.id);
+                              try {
+                                await onRejectChangeRequest(req.id);
+                              } finally {
+                                setProcessingRequestId(null);
+                              }
+                            }}
+                            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 cursor-pointer"
+                          >
+                            <XCircle className="h-3.5 w-3.5" />
+                            <span>Reject</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              if (!onApproveChangeRequest) return;
+                              setProcessingRequestId(req.id);
+                              try {
+                                await onApproveChangeRequest(req.id);
+                              } finally {
+                                setProcessingRequestId(null);
+                              }
+                            }}
+                            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            <span>Approve</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* FLOOR USER REQUEST STATUS SUMMARY */}
+            {isSectionLocked && myChangeRequests.length > 0 && (
+              <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-xs font-semibold text-slate-800">
+                  <span>My Edit / Delete Requests ({myChangeRequests.length})</span>
+                  <span className="text-[11px] font-normal text-slate-500">
+                    Admin approval required before changes take effect
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {myChangeRequests.slice(0, 4).map((req) => (
+                    <div
+                      key={req.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px]"
+                    >
+                      <div className="min-w-0 truncate">
+                        <span className="font-semibold uppercase text-slate-800">
+                          {req.requestType}
+                        </span>{' '}
+                        · <span className="text-slate-600">{req.reason}</span>
+                      </div>
+                      <span
+                        className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-bold uppercase ${
+                          req.status === 'approved'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : req.status === 'rejected'
+                              ? 'bg-red-100 text-red-800'
+                              : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        {req.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Department / Login Section Switcher Bar (Separate View per Section on Main Control) */}
             {!effectiveEntrySection &&
@@ -2109,6 +2477,19 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   {modelMap.get(selectedNote.modelId)?.name} ·{' '}
                   {partMap.get(selectedNote.partId)?.name}
                 </h3>
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+                  <span>
+                    Entered By:{' '}
+                    <strong className="text-slate-900">
+                      {selectedNote.enteredByInspector || selectedNote.enteredByUsername || '—'}
+                    </strong>
+                  </span>
+                  {selectedNote.revisedByInspector && (
+                    <span className="font-medium text-amber-700">
+                      · Revision By: {selectedNote.revisedByInspector}
+                    </span>
+                  )}
+                </div>
               </div>
               <button
                 type="button"
@@ -2119,6 +2500,12 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 <X className="h-5 w-5" />
               </button>
             </div>
+
+            {isSectionLocked && (
+              <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
+                <strong>Edit Request Mode:</strong> Floor users submit changes for Admin approval.
+              </div>
+            )}
 
             {editValidationError && (
               <div className="mt-4 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
@@ -2329,6 +2716,24 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   ))}
                 </select>
               </div>
+
+              {isSectionLocked && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Reason for Edit Request *
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={requestReason}
+                    onChange={(e) => {
+                      setRequestReason(e.target.value);
+                      setEditValidationError(null);
+                    }}
+                    placeholder="Explain why this entry needs to be edited..."
+                    className="mt-1.5 w-full rounded-lg border border-blue-300 bg-blue-50/40 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
@@ -2342,7 +2747,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
               >
                 <Trash2 className="h-4 w-4" />
-                <span>Delete</span>
+                <span>{isSectionLocked ? 'Request Delete' : 'Delete'}</span>
               </button>
 
               <div className="flex items-center gap-2">
@@ -2355,14 +2760,106 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={handleSaveDetail}
-                  className="min-h-[44px] rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 cursor-pointer"
+                  disabled={requestSubmitting}
+                  onClick={() => void handleSaveDetail()}
+                  className="min-h-[44px] rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
                 >
-                  Update
+                  {isSectionLocked
+                    ? requestSubmitting
+                      ? 'Sending...'
+                      : 'Send Edit Request'
+                    : 'Update'}
                 </button>
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* FLOOR USER DELETE REQUEST MODAL */}
+      {deleteRequestNote && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 p-0 sm:items-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={(e) => void handleSubmitDeleteRequest(e)}
+            className="w-full max-w-md rounded-t-2xl border border-slate-200 bg-white p-5 sm:rounded-xl sm:p-6"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Request Entry Delete
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {deleteRequestNote.defectCode ? `#${deleteRequestNote.defectCode} · ` : ''}
+                  {deleteRequestNote.inspectionDate} ·{' '}
+                  {modelMap.get(deleteRequestNote.modelId)?.name ?? ''} ·{' '}
+                  {deleteRequestNote.disposition} ({deleteRequestNote.affectedQty})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteRequestNote(null)}
+                className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3">
+              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                Floor users cannot delete entries directly. Your Delete Request will be sent to
+                Main Office Admin for approval.
+              </div>
+
+              {deleteRequestError && (
+                <div className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">
+                  {deleteRequestError}
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="delete-req-reason"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Reason for Delete Request *
+                </label>
+                <textarea
+                  id="delete-req-reason"
+                  rows={3}
+                  autoFocus
+                  value={deleteRequestReason}
+                  onChange={(e) => {
+                    setDeleteRequestReason(e.target.value);
+                    setDeleteRequestError(null);
+                  }}
+                  placeholder="Explain why this entry should be deleted..."
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="mt-5 flex justify-end gap-2 border-t border-slate-200 pt-4">
+              <button
+                type="button"
+                onClick={() => setDeleteRequestNote(null)}
+                className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={requestSubmitting}
+                className="min-h-[44px] rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-50 cursor-pointer"
+              >
+                {requestSubmitting ? 'Sending...' : 'Send Delete Request'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

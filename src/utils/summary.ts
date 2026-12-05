@@ -158,7 +158,8 @@ export function generateQCSummary(
   filter: SummaryFilter,
   models: ProductModel[],
   parts: PartSpec[],
-  defaultSectionName = ''
+  defaultSectionName = '',
+  showLineColumn = true
 ): ComputedQCSummary {
   const filteredNotes = filterDefectNotes(allNotes, filter).sort(
     (a, b) =>
@@ -338,7 +339,7 @@ export function generateQCSummary(
         );
         for (const n of p.notes) {
           const secLabel = n.sectionName || defaultSectionName;
-          const lineLabel = n.line?.trim() ? ` | ${n.line.trim()}` : '';
+          const lineLabel = showLineColumn && n.line?.trim() ? ` | ${n.line.trim()}` : '';
           const codeLabel = n.defectCode ? `#${n.defectCode} | ` : '';
           lines.push(
             `     - ${codeLabel}${formatDisplayDate(n.inspectionDate)}${secLabel ? ` | ${secLabel}` : ''}${lineLabel} | ${n.stage ?? 'Before'} | ${n.disposition} Qty ${n.affectedQty} | Section: ${n.responsibleSection} | Defect: ${n.dispositionReason}`
@@ -399,7 +400,8 @@ export function exportNotesToCsv(
   notes: DefectNote[],
   models: ProductModel[],
   parts: PartSpec[],
-  defaultSectionName = ''
+  defaultSectionName = '',
+  showLineColumn = true
 ): string {
   const modelMap = new Map(models.map((m) => [m.id, m]));
   const partMap = new Map(parts.map((p) => [p.id, p]));
@@ -415,7 +417,7 @@ export function exportNotesToCsv(
   const headers = [
     'Department Name',
     'Date',
-    'Line',
+    ...(showLineColumn ? ['Line'] : []),
     'Model Name',
     'Part',
     'Defect',
@@ -424,6 +426,8 @@ export function exportNotesToCsv(
     'Responsible Section',
     'Status',
     ...(hasSerials ? ['Defect Note'] : []),
+    'Entered By',
+    'Revision By',
   ];
 
   const rows = notes.map((n) => {
@@ -432,7 +436,7 @@ export function exportNotesToCsv(
     const cols: unknown[] = [
       n.sectionName || defaultSectionName,
       formatDisplayDate(n.inspectionDate),
-      n.line ?? '',
+      ...(showLineColumn ? [n.line ?? ''] : []),
       m?.name ?? n.modelId,
       p?.name ?? n.partId,
       n.dispositionReason,
@@ -444,6 +448,8 @@ export function exportNotesToCsv(
     if (hasSerials) {
       cols.push(n.defectCode ?? '');
     }
+    cols.push(n.enteredByInspector || n.enteredByUsername || '');
+    cols.push(n.revisedByInspector || '');
     return cols.map(escape).join(',');
   });
 
@@ -639,9 +645,10 @@ export async function exportCsvFile(
   models: ProductModel[],
   parts: PartSpec[],
   filenamePrefix = 'qc-summary',
-  defaultSectionName = ''
+  defaultSectionName = '',
+  showLineColumn = true
 ): Promise<ExportFileResult> {
-  const csv = exportNotesToCsv(notes, models, parts, defaultSectionName);
+  const csv = exportNotesToCsv(notes, models, parts, defaultSectionName, showLineColumn);
   const encoder = new TextEncoder();
   const bytes = encoder.encode(`\uFEFF${csv}`);
   const dateTag = new Date().toISOString().slice(0, 10);
@@ -738,7 +745,8 @@ export async function exportSummaryToExcel(
   models: ProductModel[],
   parts: PartSpec[],
   filenamePrefix = 'qc-summary',
-  defaultSectionName = ''
+  defaultSectionName = '',
+  showLineColumn = true
 ): Promise<ExportFileResult> {
   const modelMap = new Map(models.map((m) => [m.id, m]));
   const partMap = new Map(parts.map((p) => [p.id, p]));
@@ -758,7 +766,7 @@ export async function exportSummaryToExcel(
   const headers = [
     'Department Name',
     'Date',
-    'Line',
+    ...(showLineColumn ? ['Line'] : []),
     'Model Name',
     'Part',
     'Defect',
@@ -767,11 +775,14 @@ export async function exportSummaryToExcel(
     'Responsible section',
     'Status',
     ...(hasSerials ? ['Defect Note'] : []),
+    'Entered By',
+    'Revision By',
   ];
 
   const headerRow = wsEntry.addRow(headers);
   styleTableHeaderRow(headerRow);
 
+  const qtyColIndex = showLineColumn ? 7 : 6;
   summary.filteredNotes.forEach((n, idx) => {
     const m = modelMap.get(n.modelId);
     const p = partMap.get(n.partId);
@@ -779,7 +790,7 @@ export async function exportSummaryToExcel(
     const rowValues: unknown[] = [
       n.sectionName || defaultSectionName,
       parsedDate,
-      n.line ?? '',
+      ...(showLineColumn ? [n.line ?? ''] : []),
       m?.name ?? n.modelId,
       p?.name ?? n.partId,
       n.dispositionReason,
@@ -791,6 +802,8 @@ export async function exportSummaryToExcel(
     if (hasSerials) {
       rowValues.push(n.defectCode ?? '');
     }
+    rowValues.push(n.enteredByInspector || n.enteredByUsername || '');
+    rowValues.push(n.revisedByInspector || '');
 
     const row = wsEntry.addRow(rowValues);
     styleTableBodyRow(row, idx);
@@ -798,14 +811,29 @@ export async function exportSummaryToExcel(
     if (parsedDate instanceof Date) {
       dateCell.numFmt = 'dd-mmm-yyyy';
     }
-    row.getCell(7).numFmt = '#,##0';
+    row.getCell(qtyColIndex).numFmt = '#,##0';
   });
 
   wsEntry.autoFilter = {
     from: { row: 1, column: 1 },
     to: { row: 1, column: headers.length },
   };
-  applyAutoColumnWidths(wsEntry, [19, 14, 14, 19, 14, 22, 11, 12, 20, 12, 13]);
+  const colMinWidths = [
+    19,
+    14,
+    ...(showLineColumn ? [14] : []),
+    19,
+    14,
+    22,
+    11,
+    12,
+    20,
+    12,
+    ...(hasSerials ? [13] : []),
+    18,
+    18,
+  ];
+  applyAutoColumnWidths(wsEntry, colMinWidths);
 
   // Sheet 2: Pivot (Section & Model Pivot Summary with matching Times New Roman Steel Blue styling)
   const resolvedSectionLabel = resolveExportSectionLabel(

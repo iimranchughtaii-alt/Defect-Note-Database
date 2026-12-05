@@ -60,6 +60,55 @@ export function sectionsOverlap(
   return listA.some((s) => listB.includes(s));
 }
 
+export interface SectionLineConfig {
+  sectionName: string;
+  lineEnabled?: boolean;
+}
+
+export function isLineEnabledForSection(
+  sectionName: string | undefined,
+  sectionAccounts: SectionLineConfig[] = [],
+  fallbackLineEnabled = true
+): boolean {
+  const clean = (sectionName ?? '').trim().toLowerCase();
+  if (!clean) return fallbackLineEnabled;
+  const matching = sectionAccounts.filter(
+    (a) => a.sectionName.trim().toLowerCase() === clean
+  );
+  if (matching.length === 0) return fallbackLineEnabled;
+  if (matching.some((a) => a.lineEnabled === false)) return false;
+  return matching[0].lineEnabled ?? fallbackLineEnabled;
+}
+
+export function shouldIncludeLineInExport(
+  targetSection: string | undefined,
+  notes: DefectNote[],
+  sectionAccounts: SectionLineConfig[] = [],
+  fallbackLineEnabled = true
+): boolean {
+  const cleanTarget = (targetSection ?? '').trim();
+  if (
+    cleanTarget &&
+    cleanTarget !== 'ALL' &&
+    cleanTarget !== '__UNASSIGNED__' &&
+    cleanTarget !== 'Unassigned'
+  ) {
+    return isLineEnabledForSection(cleanTarget, sectionAccounts, fallbackLineEnabled);
+  }
+  if (notes.length > 0) {
+    return notes.some((n) => {
+      const sec = n.sectionName?.trim();
+      return sec
+        ? isLineEnabledForSection(sec, sectionAccounts, fallbackLineEnabled)
+        : fallbackLineEnabled;
+    });
+  }
+  if (sectionAccounts.length > 0) {
+    return sectionAccounts.some((a) => a.lineEnabled !== false);
+  }
+  return fallbackLineEnabled;
+}
+
 /**
  * Data Validation strictly for Line, Models, Parts, Stage (Before/After), Disposition, and Section Name.
  */

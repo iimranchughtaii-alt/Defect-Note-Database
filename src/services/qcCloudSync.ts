@@ -16,6 +16,7 @@ import {
 } from 'firebase/firestore';
 import { OperationType, db, handleFirestoreError } from '../firebase';
 import {
+  ChangeRequestSpec,
   DefectNote,
   PartSpec,
   ProductModel,
@@ -52,6 +53,7 @@ export interface UserWorkspaceLink {
   workspaceId: string;
   username: string;
   sectionName: string;
+  inspectorName?: string;
   role: 'owner' | 'section';
 }
 
@@ -60,6 +62,8 @@ export interface SectionAccountSpec {
   username: string;
   email: string;
   sectionName: string;
+  inspectorName: string;
+  accessPassword?: string;
   active: boolean;
   lineEnabled?: boolean;
   updatedAt: string;
@@ -74,6 +78,7 @@ export interface WorkspaceCallbacks {
   onNotes: (notes: DefectNote[]) => void;
   onSnapshots: (snapshots: SavedSummarySnapshot[]) => void;
   onSectionAccounts?: (accounts: SectionAccountSpec[]) => void;
+  onChangeRequests?: (requests: ChangeRequestSpec[]) => void;
   onError?: (err: Error) => void;
 }
 
@@ -476,9 +481,11 @@ export async function verifyWorkspaceMembership(
 export function subscribeToWorkspaceBundle(
   workspaceId: string,
   currentUid: string,
-  callbacks: WorkspaceCallbacks
+  callbacks: WorkspaceCallbacks,
+  options?: { isOwner?: boolean }
 ): Unsubscribe {
   const wsId = sanitizeId(workspaceId, 'ws');
+  const isOwner = options?.isOwner ?? wsId === currentUid;
   const unsubs: Unsubscribe[] = [];
 
   const wsPath = `workspaces/${wsId}`;
@@ -659,6 +666,22 @@ export function subscribeToWorkspaceBundle(
           const code = typeof x.defectCode === 'string' && x.defectCode.trim() ? x.defectCode.trim() : undefined;
           const secName = typeof x.sectionName === 'string' && x.sectionName.trim() ? x.sectionName.trim() : undefined;
           const lineName = typeof x.line === 'string' && x.line.trim() ? x.line.trim() : undefined;
+          const enteredByInspector =
+            typeof x.enteredByInspector === 'string' && x.enteredByInspector.trim()
+              ? x.enteredByInspector.trim()
+              : undefined;
+          const enteredByUsername =
+            typeof x.enteredByUsername === 'string' && x.enteredByUsername.trim()
+              ? x.enteredByUsername.trim()
+              : undefined;
+          const enteredByUid =
+            typeof x.createdBy === 'string' && x.createdBy.trim() ? x.createdBy.trim() : undefined;
+          const revisedByInspector =
+            typeof x.revisedByInspector === 'string' && x.revisedByInspector.trim()
+              ? x.revisedByInspector.trim()
+              : undefined;
+          const revisedAt =
+            typeof x.revisedAt === 'string' && x.revisedAt.trim() ? x.revisedAt.trim() : undefined;
           return {
             id: String(x.id || d.id),
             ...(code ? { defectCode: code } : {}),
@@ -673,6 +696,11 @@ export function subscribeToWorkspaceBundle(
             affectedQty: Number(x.affectedQty) || 1,
             dispositionReason: String(x.dispositionReason || ''),
             responsibleSection: String(x.responsibleSection || ''),
+            ...(enteredByInspector ? { enteredByInspector } : {}),
+            ...(enteredByUsername ? { enteredByUsername } : {}),
+            ...(enteredByUid ? { enteredByUid } : {}),
+            ...(revisedByInspector ? { revisedByInspector } : {}),
+            ...(revisedAt ? { revisedAt } : {}),
           };
         });
         list.sort(
@@ -727,30 +755,149 @@ export function subscribeToWorkspaceBundle(
   );
 
   if (callbacks.onSectionAccounts) {
-    const accountsPath = `${wsPath}/sectionAccounts`;
+    if (isOwner) {
+      const accountsPath = `${wsPath}/sectionAccounts`;
+      unsubs.push(
+        onSnapshot(
+          query(
+            collection(db, 'workspaces', wsId, 'sectionAccounts'),
+            where('workspaceOwnerId', '==', currentUid)
+          ),
+          (snap) => {
+            const list: SectionAccountSpec[] = snap.docs.map((d) => {
+              const x = d.data();
+              return {
+                id: String(x.id || d.id),
+                username: String(x.username || ''),
+                email: String(x.email || ''),
+                sectionName: String(x.sectionName || ''),
+                inspectorName: String(x.inspectorName || x.username || ''),
+                ...(typeof x.accessPassword === 'string' && x.accessPassword
+                  ? { accessPassword: x.accessPassword }
+                  : {}),
+                active: x.active !== false,
+                ...(typeof x.lineEnabled === 'boolean' ? { lineEnabled: x.lineEnabled } : {}),
+                updatedAt: toIsoString(x.updatedAt),
+              };
+            });
+            list.sort(
+              (a, b) =>
+                a.sectionName.localeCompare(b.sectionName) || a.username.localeCompare(b.username)
+            );
+            callbacks.onSectionAccounts?.(list);
+          },
+          (error) => {
+            if (isOfflineOrNetworkError(error)) return;
+            try {
+              handleFirestoreError(error, OperationType.LIST, accountsPath);
+            } catch (wrapped) {
+              callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+            }
+          }
+        )
+      );
+    } else {
+      const cleanUid = sanitizeId(currentUid, 'uid');
+      const ownAccountPath = `${wsPath}/sectionAccounts/${cleanUid}`;
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'workspaces', wsId, 'sectionAccounts', cleanUid),
+          (snap) => {
+            if (!snap.exists()) {
+              callbacks.onSectionAccounts?.([]);
+              return;
+            }
+            const x = snap.data();
+            callbacks.onSectionAccounts?.([
+              {
+                id: String(x.id || snap.id),
+                username: String(x.username || ''),
+                email: String(x.email || ''),
+                sectionName: String(x.sectionName || ''),
+                inspectorName: String(x.inspectorName || x.username || ''),
+                active: x.active !== false,
+                ...(typeof x.lineEnabled === 'boolean' ? { lineEnabled: x.lineEnabled } : {}),
+                updatedAt: toIsoString(x.updatedAt),
+              },
+            ]);
+          },
+          (error) => {
+            if (isOfflineOrNetworkError(error)) return;
+            try {
+              handleFirestoreError(error, OperationType.GET, ownAccountPath);
+            } catch (wrapped) {
+              callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+            }
+          }
+        )
+      );
+    }
+  }
+
+  if (callbacks.onChangeRequests) {
+    const requestsPath = `${wsPath}/changeRequests`;
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'workspaces', wsId, 'sectionAccounts'), where('memberUids', 'array-contains', currentUid)),
+        query(
+          collection(db, 'workspaces', wsId, 'changeRequests'),
+          where('memberUids', 'array-contains', currentUid)
+        ),
         (snap) => {
-          const list: SectionAccountSpec[] = snap.docs.map((d) => {
+          const list: ChangeRequestSpec[] = snap.docs.map((d) => {
             const x = d.data();
+            const p = x.proposedNote as Record<string, unknown> | undefined;
             return {
               id: String(x.id || d.id),
-              username: String(x.username || ''),
-              email: String(x.email || ''),
+              noteId: String(x.noteId || ''),
+              requestType: x.requestType === 'delete' ? 'delete' : 'edit',
+              status:
+                x.status === 'approved'
+                  ? 'approved'
+                  : x.status === 'rejected'
+                    ? 'rejected'
+                    : 'pending',
               sectionName: String(x.sectionName || ''),
-              active: x.active !== false,
-              ...(typeof x.lineEnabled === 'boolean' ? { lineEnabled: x.lineEnabled } : {}),
+              requestedByUid: String(x.requestedByUid || ''),
+              requestedByUsername: String(x.requestedByUsername || ''),
+              requestedByInspector: String(x.requestedByInspector || x.requestedByUsername || ''),
+              reason: String(x.reason || ''),
+              ...(p && typeof p === 'object'
+                ? {
+                    proposedNote: {
+                      defectCode: String(p.defectCode || ''),
+                      inspectionDate: String(p.inspectionDate || ''),
+                      sectionName: String(p.sectionName || ''),
+                      line: String(p.line || ''),
+                      modelId: String(p.modelId || ''),
+                      partId: String(p.partId || ''),
+                      stage: p.stage === 'After' ? 'After' : 'Before',
+                      disposition: p.disposition === 'Rework' ? 'Rework' : 'Rejected',
+                      affectedQty: Number(p.affectedQty) || 1,
+                      dispositionReason: String(p.dispositionReason || ''),
+                      responsibleSection: String(p.responsibleSection || ''),
+                    },
+                  }
+                : {}),
+              ...(typeof x.reviewedBy === 'string' && x.reviewedBy
+                ? { reviewedBy: x.reviewedBy }
+                : {}),
+              ...(typeof x.reviewedAt === 'string' && x.reviewedAt
+                ? { reviewedAt: x.reviewedAt }
+                : {}),
+              ...(typeof x.reviewNote === 'string' && x.reviewNote
+                ? { reviewNote: x.reviewNote }
+                : {}),
+              createdAt: toIsoString(x.createdAt),
               updatedAt: toIsoString(x.updatedAt),
             };
           });
-          list.sort((a, b) => a.sectionName.localeCompare(b.sectionName) || a.username.localeCompare(b.username));
-          callbacks.onSectionAccounts?.(list);
+          list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+          callbacks.onChangeRequests?.(list);
         },
         (error) => {
           if (isOfflineOrNetworkError(error)) return;
           try {
-            handleFirestoreError(error, OperationType.LIST, accountsPath);
+            handleFirestoreError(error, OperationType.LIST, requestsPath);
           } catch (wrapped) {
             callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
           }
@@ -802,6 +949,19 @@ export async function saveModelToCloud(
   }
 }
 
+export async function deleteModelFromCloud(
+  ws: CloudWorkspaceDoc,
+  modelId: string
+): Promise<void> {
+  const id = sanitizeId(modelId, 'model');
+  const path = `workspaces/${ws.workspaceId}/models/${id}`;
+  try {
+    await deleteDoc(doc(db, 'workspaces', ws.workspaceId, 'models', id));
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function savePartToCloud(
   ws: CloudWorkspaceDoc,
   currentUid: string,
@@ -845,6 +1005,19 @@ export async function savePartToCloud(
   }
 }
 
+export async function deletePartFromCloud(
+  ws: CloudWorkspaceDoc,
+  partId: string
+): Promise<void> {
+  const id = sanitizeId(partId, 'part');
+  const path = `workspaces/${ws.workspaceId}/parts/${id}`;
+  try {
+    await deleteDoc(doc(db, 'workspaces', ws.workspaceId, 'parts', id));
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function saveSectionToCloud(
   ws: CloudWorkspaceDoc,
   currentUid: string,
@@ -878,6 +1051,19 @@ export async function saveSectionToCloud(
     }
   } catch (error) {
     assertNotPermissionError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteSectionFromCloud(
+  ws: CloudWorkspaceDoc,
+  sectionId: string
+): Promise<void> {
+  const id = sanitizeId(sectionId, 'sec');
+  const path = `workspaces/${ws.workspaceId}/sections/${id}`;
+  try {
+    await deleteDoc(doc(db, 'workspaces', ws.workspaceId, 'sections', id));
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.DELETE, path);
   }
 }
 
@@ -943,6 +1129,8 @@ export async function addDefectNoteToCloud(
   const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(note.inspectionDate)
     ? note.inspectionDate
     : new Date().toISOString().slice(0, 10);
+  const enteredByInspector = clampString(note.enteredByInspector ?? '', 120);
+  const enteredByUsername = clampString(note.enteredByUsername ?? '', 80);
 
   try {
     await setDoc(ref, {
@@ -960,6 +1148,8 @@ export async function addDefectNoteToCloud(
       affectedQty: Math.max(1, Math.min(1000000, Math.floor(Number(note.affectedQty) || 1))),
       dispositionReason: clampString(note.dispositionReason, 500),
       responsibleSection: clampString(note.responsibleSection, 120),
+      ...(enteredByInspector ? { enteredByInspector } : {}),
+      ...(enteredByUsername ? { enteredByUsername } : {}),
       createdBy: sanitizeId(currentUid, 'uid'),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -987,6 +1177,10 @@ export async function updateDefectNoteInCloud(
   const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(merged.inspectionDate)
     ? merged.inspectionDate
     : new Date().toISOString().slice(0, 10);
+  const enteredByInspector = clampString(merged.enteredByInspector ?? '', 120);
+  const enteredByUsername = clampString(merged.enteredByUsername ?? '', 80);
+  const revisedByInspector = clampString(merged.revisedByInspector ?? '', 120);
+  const revisedAt = clampString(merged.revisedAt ?? '', 64);
 
   try {
     await updateDoc(ref, {
@@ -1001,6 +1195,10 @@ export async function updateDefectNoteInCloud(
       affectedQty: Math.max(1, Math.min(1000000, Math.floor(Number(merged.affectedQty) || 1))),
       dispositionReason: clampString(merged.dispositionReason, 500),
       responsibleSection: clampString(merged.responsibleSection, 120),
+      ...(enteredByInspector ? { enteredByInspector } : {}),
+      ...(enteredByUsername ? { enteredByUsername } : {}),
+      ...(revisedByInspector ? { revisedByInspector } : {}),
+      ...(revisedAt ? { revisedAt } : {}),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -1058,6 +1256,7 @@ export async function saveSnapshotToCloud(
         datePreset: snap.filter?.datePreset ?? 'all',
         startDate: clampString(snap.filter?.startDate ?? '', 20),
         endDate: clampString(snap.filter?.endDate ?? '', 20),
+        entrySection: clampString(snap.filter?.entrySection ?? 'ALL', 120) || 'ALL',
         line: clampString(snap.filter?.line ?? 'ALL', 80) || 'ALL',
         modelId: clampString(snap.filter?.modelId ?? 'ALL', 128) || 'ALL',
         partId: clampString(snap.filter?.partId ?? 'ALL', 128) || 'ALL',
@@ -1153,12 +1352,15 @@ export async function updateWorkspaceMembersInCloud(
       'lines',
       'notes',
       'snapshots',
+      'changeRequests',
     ] as const;
     for (const sub of subcollections) {
       const snap = await getDocs(
         query(
           collection(db, 'workspaces', ws.workspaceId, sub),
-          where('memberUids', 'array-contains', currentUid)
+          sub === 'sectionAccounts'
+            ? where('workspaceOwnerId', '==', currentUid)
+            : where('memberUids', 'array-contains', currentUid)
         )
       );
       for (let i = 0; i < snap.docs.length; i += 400) {
@@ -1184,11 +1386,13 @@ export async function getUserWorkspaceLink(uid: string): Promise<UserWorkspaceLi
     const snap = await getDoc(doc(db, 'userWorkspaces', cleanUid));
     if (!snap.exists()) return null;
     const x = snap.data();
+    const inspectorName = clampString(x.inspectorName ?? '', 120);
     return {
       uid: String(x.uid || cleanUid),
       workspaceId: String(x.workspaceId || ''),
       username: String(x.username || ''),
       sectionName: String(x.sectionName || ''),
+      ...(inspectorName ? { inspectorName } : {}),
       role: x.role === 'section' ? 'section' : 'owner',
     };
   } catch (error) {
@@ -1200,7 +1404,8 @@ export async function getUserWorkspaceLink(uid: string): Promise<UserWorkspaceLi
 export async function upsertOwnerWorkspaceLink(
   wsId: string,
   uid: string,
-  username: string
+  username: string,
+  inspectorName?: string
 ): Promise<void> {
   const cleanUid = sanitizeId(uid, 'uid');
   const cleanWsId = sanitizeId(wsId, 'ws');
@@ -1209,10 +1414,12 @@ export async function upsertOwnerWorkspaceLink(
     const ref = doc(db, 'userWorkspaces', cleanUid);
     const existing = await getDoc(ref);
     const cleanUser = clampString(username, 80) || 'office-admin';
+    const cleanInspector = clampString(inspectorName ?? '', 120);
     if (existing.exists()) {
       await updateDoc(ref, {
         username: cleanUser,
         sectionName: clampString(existing.data()?.sectionName ?? '', 120),
+        ...(cleanInspector ? { inspectorName: cleanInspector } : {}),
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -1221,6 +1428,7 @@ export async function upsertOwnerWorkspaceLink(
         workspaceId: cleanWsId,
         username: cleanUser,
         sectionName: '',
+        ...(cleanInspector ? { inspectorName: cleanInspector } : {}),
         role: 'owner',
         updatedAt: serverTimestamp(),
       });
@@ -1238,6 +1446,8 @@ export async function createSectionAccountInCloud(
     username: string;
     email: string;
     sectionName: string;
+    inspectorName: string;
+    accessPassword: string;
     lineEnabled?: boolean;
   }
 ): Promise<void> {
@@ -1248,6 +1458,8 @@ export async function createSectionAccountInCloud(
   const accountPath = `workspaces/${ws.workspaceId}/sectionAccounts/${cleanMemberUid}`;
   const cleanUsername = clampString(payload.username, 80) || 'section-user';
   const cleanSection = clampString(payload.sectionName, 120) || 'General';
+  const cleanInspector = clampString(payload.inspectorName, 120) || cleanUsername;
+  const cleanPassword = clampString(payload.accessPassword, 64);
   const cleanEmail = clampString(payload.email, 160);
   const lineEnabled = payload.lineEnabled !== false;
 
@@ -1259,6 +1471,8 @@ export async function createSectionAccountInCloud(
       username: cleanUsername,
       email: cleanEmail,
       sectionName: cleanSection,
+      inspectorName: cleanInspector,
+      ...(cleanPassword.length >= 4 ? { accessPassword: cleanPassword } : {}),
       active: true,
       lineEnabled,
       createdBy: sanitizeId(ownerUid, 'uid'),
@@ -1276,6 +1490,7 @@ export async function createSectionAccountInCloud(
       workspaceId: ws.workspaceId,
       username: cleanUsername,
       sectionName: cleanSection,
+      inspectorName: cleanInspector,
       role: 'section',
       updatedAt: serverTimestamp(),
     });
@@ -1300,6 +1515,71 @@ export async function updateSectionAccountsLineEnabledInCloud(
     } catch (error) {
       assertNotPermissionError(error, OperationType.UPDATE, accountPath);
     }
+  }
+}
+
+export async function updateSectionAccountDetailsInCloud(
+  ws: CloudWorkspaceDoc,
+  accountId: string,
+  updates: {
+    sectionName?: string;
+    inspectorName?: string;
+    accessPassword?: string;
+  }
+): Promise<void> {
+  const cleanId = sanitizeId(accountId, 'uid');
+  const accountPath = `workspaces/${ws.workspaceId}/sectionAccounts/${cleanId}`;
+  const patch: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  const linkPatch: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+
+  if (typeof updates.sectionName === 'string') {
+    const cleanSection = clampString(updates.sectionName, 120);
+    if (cleanSection) {
+      patch.sectionName = cleanSection;
+      linkPatch.sectionName = cleanSection;
+    }
+  }
+  if (typeof updates.inspectorName === 'string') {
+    const cleanInspector = clampString(updates.inspectorName, 120);
+    if (cleanInspector) {
+      patch.inspectorName = cleanInspector;
+      linkPatch.inspectorName = cleanInspector;
+    }
+  }
+  if (typeof updates.accessPassword === 'string') {
+    const cleanPassword = clampString(updates.accessPassword, 64);
+    if (cleanPassword.length >= 4) {
+      patch.accessPassword = cleanPassword;
+    }
+  }
+
+  if (Object.keys(patch).length <= 1) {
+    return;
+  }
+
+  try {
+    await updateDoc(doc(db, 'workspaces', ws.workspaceId, 'sectionAccounts', cleanId), patch);
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.UPDATE, accountPath);
+  }
+
+  if (cleanId === ws.ownerId || Object.keys(linkPatch).length <= 1) {
+    return;
+  }
+
+  const linkPath = `userWorkspaces/${cleanId}`;
+  try {
+    const linkRef = doc(db, 'userWorkspaces', cleanId);
+    const snap = await getDoc(linkRef);
+    if (snap.exists() && snap.data()?.role === 'section') {
+      await updateDoc(linkRef, linkPatch);
+    }
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.UPDATE, linkPath);
   }
 }
 
@@ -1335,7 +1615,8 @@ export async function toggleSectionAccountActiveInCloud(
 export async function deleteSectionAccountFromCloud(
   ws: CloudWorkspaceDoc,
   ownerUid: string,
-  accountId: string
+  accountId: string,
+  skipMemberSync = false
 ): Promise<void> {
   const cleanId = sanitizeId(accountId, 'uid');
   const accountPath = `workspaces/${ws.workspaceId}/sectionAccounts/${cleanId}`;
@@ -1347,11 +1628,102 @@ export async function deleteSectionAccountFromCloud(
 
   const linkPath = `userWorkspaces/${cleanId}`;
   try {
-    await deleteDoc(doc(db, 'userWorkspaces', cleanId));
+    const linkRef = doc(db, 'userWorkspaces', cleanId);
+    const linkSnap = await getDoc(linkRef);
+    if (linkSnap.exists()) {
+      await deleteDoc(linkRef);
+    }
   } catch (error) {
     assertNotPermissionError(error, OperationType.DELETE, linkPath);
   }
 
-  const nextMembers = ws.memberUids.filter((m) => m !== cleanId);
-  await updateWorkspaceMembersInCloud(ws, ownerUid, nextMembers);
+  if (!skipMemberSync) {
+    const nextMembers = ws.memberUids.filter((m) => m !== cleanId);
+    await updateWorkspaceMembersInCloud(ws, ownerUid, nextMembers);
+  }
+}
+
+export async function createChangeRequestInCloud(
+  ws: CloudWorkspaceDoc,
+  currentUid: string,
+  req: ChangeRequestSpec
+): Promise<void> {
+  const id = sanitizeId(req.id, 'creq');
+  const path = `workspaces/${ws.workspaceId}/changeRequests/${id}`;
+  const cleanUid = sanitizeId(currentUid, 'uid');
+  const p = req.proposedNote;
+  try {
+    await setDoc(doc(db, 'workspaces', ws.workspaceId, 'changeRequests', id), {
+      id,
+      workspaceOwnerId: ws.ownerId,
+      memberUids: normalizeMemberUids(ws.memberUids, ws.ownerId),
+      noteId: sanitizeId(req.noteId, 'qcn'),
+      requestType: req.requestType === 'delete' ? 'delete' : 'edit',
+      status: 'pending',
+      sectionName: clampString(req.sectionName, 120),
+      requestedByUid: cleanUid,
+      requestedByUsername: clampString(req.requestedByUsername, 80) || 'floor-user',
+      requestedByInspector: clampString(req.requestedByInspector, 120) || 'Inspector',
+      reason: clampString(req.reason, 500),
+      ...(req.requestType === 'edit' && p
+        ? {
+            proposedNote: {
+              defectCode: clampString(p.defectCode ?? '', 32).replace(/\D/g, ''),
+              inspectionDate: /^\d{4}-\d{2}-\d{2}$/.test(p.inspectionDate)
+                ? p.inspectionDate
+                : new Date().toISOString().slice(0, 10),
+              sectionName: clampString(p.sectionName ?? '', 120),
+              line: clampString(p.line ?? '', 80),
+              modelId: sanitizeId(p.modelId, 'model'),
+              partId: sanitizeId(p.partId, 'part'),
+              stage: p.stage === 'After' ? 'After' : 'Before',
+              disposition: p.disposition === 'Rework' ? 'Rework' : 'Rejected',
+              affectedQty: Math.max(1, Math.min(1000000, Math.floor(Number(p.affectedQty) || 1))),
+              dispositionReason: clampString(p.dispositionReason, 500),
+              responsibleSection: clampString(p.responsibleSection, 120),
+            },
+          }
+        : {}),
+      createdBy: cleanUid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateChangeRequestStatusInCloud(
+  ws: CloudWorkspaceDoc,
+  reviewerLabel: string,
+  requestId: string,
+  status: 'approved' | 'rejected',
+  reviewNote?: string
+): Promise<void> {
+  const id = sanitizeId(requestId, 'creq');
+  const path = `workspaces/${ws.workspaceId}/changeRequests/${id}`;
+  try {
+    await updateDoc(doc(db, 'workspaces', ws.workspaceId, 'changeRequests', id), {
+      status,
+      reviewedBy: clampString(reviewerLabel, 128) || 'Admin',
+      reviewedAt: new Date().toISOString(),
+      ...(reviewNote ? { reviewNote: clampString(reviewNote, 300) } : {}),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteChangeRequestFromCloud(
+  ws: CloudWorkspaceDoc,
+  requestId: string
+): Promise<void> {
+  const id = sanitizeId(requestId, 'creq');
+  const path = `workspaces/${ws.workspaceId}/changeRequests/${id}`;
+  try {
+    await deleteDoc(doc(db, 'workspaces', ws.workspaceId, 'changeRequests', id));
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.DELETE, path);
+  }
 }

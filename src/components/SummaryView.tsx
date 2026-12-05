@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   BookmarkPlus,
@@ -7,6 +7,7 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  Lock,
   Printer,
   Trash2,
 } from 'lucide-react';
@@ -39,6 +40,7 @@ import {
   generateQCSummary,
   ParetoItem,
 } from '../utils/summary';
+import { matchesSectionScope } from '../utils/validation';
 
 import type { SectionAccountSpec } from '../services/qcCloudSync';
 
@@ -49,6 +51,7 @@ interface SummaryViewProps {
   lines: ProductionLineSpec[];
   notes: DefectNote[];
   activeSection?: string;
+  isSectionLocked?: boolean;
   sectionAccounts?: SectionAccountSpec[];
   savedSnapshots: SavedSummarySnapshot[];
   onSaveSnapshot: (snapshot: SavedSummarySnapshot) => void;
@@ -494,18 +497,76 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
   lines,
   notes,
   activeSection = '',
+  isSectionLocked = false,
   sectionAccounts = [],
   savedSnapshots,
   onSaveSnapshot,
   onDeleteSnapshot,
   onNotify,
 }) => {
-  const [filter, setFilter] = useState<SummaryFilter>(DEFAULT_FILTER);
+  const lockedSectionName = activeSection.trim();
+  const [filter, setFilter] = useState<SummaryFilter>(() => ({
+    ...DEFAULT_FILTER,
+    entrySection: isSectionLocked && lockedSectionName ? lockedSectionName : 'ALL',
+  }));
   const [chartDimension, setChartDimension] = useState<ChartDimension>('combined');
   const [snapshotTitle, setSnapshotTitle] = useState('');
   const [copied, setCopied] = useState(false);
   const [activeReportModal, setActiveReportModal] =
     useState<SavedSummarySnapshot | null>(null);
+
+  useEffect(() => {
+    if (isSectionLocked && lockedSectionName) {
+      setFilter((prev) =>
+        prev.entrySection === lockedSectionName
+          ? prev
+          : { ...prev, entrySection: lockedSectionName }
+      );
+      if (chartDimension === 'entrySection') {
+        setChartDimension('combined');
+      }
+    }
+  }, [isSectionLocked, lockedSectionName, chartDimension]);
+
+  const scopedModels = useMemo(
+    () =>
+      isSectionLocked && lockedSectionName
+        ? models.filter((m) => matchesSectionScope(m.sectionNames, lockedSectionName))
+        : models,
+    [isSectionLocked, lockedSectionName, models]
+  );
+
+  const scopedParts = useMemo(
+    () =>
+      isSectionLocked && lockedSectionName
+        ? parts.filter((p) => matchesSectionScope(p.sectionNames, lockedSectionName))
+        : parts,
+    [isSectionLocked, lockedSectionName, parts]
+  );
+
+  const scopedSections = useMemo(
+    () =>
+      isSectionLocked && lockedSectionName
+        ? sections.filter((s) => matchesSectionScope(s.sectionNames, lockedSectionName))
+        : sections,
+    [isSectionLocked, lockedSectionName, sections]
+  );
+
+  const scopedLines = useMemo(
+    () =>
+      isSectionLocked && lockedSectionName
+        ? lines.filter((l) => matchesSectionScope(l.sectionNames, lockedSectionName))
+        : lines,
+    [isSectionLocked, lockedSectionName, lines]
+  );
+
+  const visibleSnapshots = useMemo(() => {
+    if (!isSectionLocked || !lockedSectionName) return savedSnapshots;
+    const target = lockedSectionName.toLowerCase();
+    return savedSnapshots.filter(
+      (snap) => (snap.filter.entrySection ?? '').trim().toLowerCase() === target
+    );
+  }, [isSectionLocked, lockedSectionName, savedSnapshots]);
 
   const summary = useMemo(
     () => generateQCSummary(notes, filter, models, parts, activeSection),
@@ -666,59 +727,86 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
   }, [summary.filteredNotes]);
 
   const availablePartsForFilter = useMemo(() => {
-    if (filter.modelId === 'ALL') return parts;
-    return parts.filter((p) => p.compatibleModelIds.includes(filter.modelId));
-  }, [parts, filter.modelId]);
+    if (filter.modelId === 'ALL') return scopedParts;
+    return scopedParts.filter((p) => p.compatibleModelIds.includes(filter.modelId));
+  }, [scopedParts, filter.modelId]);
 
   const allLines = useMemo(() => {
-    const s = new Set<string>(lines.map((ln) => ln.name));
+    const s = new Set<string>(scopedLines.map((ln) => ln.name));
     for (const n of notes) {
       if (n.line) s.add(n.line);
     }
     return Array.from(s);
-  }, [lines, notes]);
+  }, [scopedLines, notes]);
 
   const allSections = useMemo(() => {
-    const s = new Set<string>(sections.map((sec) => sec.name));
+    const s = new Set<string>(scopedSections.map((sec) => sec.name));
     for (const n of notes) {
       if (n.responsibleSection) s.add(n.responsibleSection);
     }
     return Array.from(s);
-  }, [sections, notes]);
+  }, [scopedSections, notes]);
 
-  const { allEntrySections, hasUnassignedEntrySection } = useMemo(() => {
+  const { allEntrySections, hasUnassignedEntrySection, entrySectionBreakdown } = useMemo(() => {
     const s = new Set<string>();
     let hasUnassigned = false;
     for (const acc of sectionAccounts) {
       const trimmed = acc.sectionName.trim();
       if (trimmed) s.add(trimmed);
     }
+    const map = new Map<
+      string,
+      { sectionLabel: string; entries: number; rejectedQty: number; reworkQty: number; totalQty: number }
+    >();
     for (const n of notes) {
       const trimmed = n.sectionName?.trim();
       if (trimmed) s.add(trimmed);
       else hasUnassigned = true;
+
+      const key = trimmed || 'Unassigned';
+      const rej = n.disposition === 'Rejected' ? n.affectedQty : 0;
+      const rew = n.disposition === 'Rework' ? n.affectedQty : 0;
+      const cur = map.get(key);
+      if (cur) {
+        cur.entries += 1;
+        cur.rejectedQty += rej;
+        cur.reworkQty += rew;
+        cur.totalQty += n.affectedQty;
+      } else {
+        map.set(key, {
+          sectionLabel: key,
+          entries: 1,
+          rejectedQty: rej,
+          reworkQty: rew,
+          totalQty: n.affectedQty,
+        });
+      }
     }
+    const breakdown = Array.from(map.values()).sort(
+      (a, b) => b.totalQty - a.totalQty || a.sectionLabel.localeCompare(b.sectionLabel)
+    );
     return {
       allEntrySections: Array.from(s).sort((a, b) => a.localeCompare(b)),
       hasUnassignedEntrySection: hasUnassigned,
+      entrySectionBreakdown: breakdown,
     };
   }, [sectionAccounts, notes]);
 
   const activeModelsCount = useMemo(
-    () => models.filter((m) => m.status === 'Active').length,
-    [models]
+    () => scopedModels.filter((m) => m.status === 'Active').length,
+    [scopedModels]
   );
   const activePartsCount = useMemo(
-    () => parts.filter((p) => p.active).length,
-    [parts]
+    () => scopedParts.filter((p) => p.active).length,
+    [scopedParts]
   );
   const activeLinesCount = useMemo(
-    () => lines.filter((l) => l.active).length,
-    [lines]
+    () => scopedLines.filter((l) => l.active).length,
+    [scopedLines]
   );
   const activeSectionsCount = useMemo(
-    () => sections.filter((s) => s.active).length,
-    [sections]
+    () => scopedSections.filter((s) => s.active).length,
+    [scopedSections]
   );
 
   const handleCopyReport = async (text: string) => {
@@ -738,13 +826,27 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
       ? filter.entrySection
       : activeSection;
 
-  const handleExportExcel = async () => {
+  const handleExportExcel = async (sectionOverride?: string) => {
+    const targetSection = sectionOverride ?? exportSectionLabel;
+    const targetSummary =
+      sectionOverride !== undefined
+        ? generateQCSummary(
+            notes,
+            { ...filter, entrySection: sectionOverride },
+            models,
+            parts,
+            sectionOverride
+          )
+        : summary;
+    const slug = sectionOverride
+      ? `royal-fan-qc-${sectionOverride.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
+      : 'royal-fan-qc-summary';
     const res = await exportSummaryToExcel(
-      summary,
+      targetSummary,
       models,
       parts,
-      'royal-fan-qc-summary',
-      exportSectionLabel
+      slug,
+      targetSection
     );
     onNotify?.(
       res.ok ? 'Excel Exported' : 'Excel Export Failed',
@@ -971,7 +1073,7 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
               className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
             >
               <option value="ALL">All Models</option>
-              {models.map((m) => (
+              {scopedModels.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.name}
                 </option>
@@ -1078,36 +1180,91 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
             </select>
           </div>
 
-          <div>
-            <label
-              htmlFor="sum-entry-section"
-              className="block text-xs font-semibold text-slate-700"
-            >
-              Entry Section (User)
-            </label>
-            <select
-              id="sum-entry-section"
-              value={filter.entrySection ?? 'ALL'}
-              onChange={(e) =>
-                setFilter((prev) => ({
-                  ...prev,
-                  entrySection: e.target.value,
-                }))
-              }
-              className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-            >
-              <option value="ALL">All User Sections</option>
+          {!isSectionLocked && (
+            <div>
+              <label
+                htmlFor="sum-entry-section"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                Entry Section (User)
+              </label>
+              <select
+                id="sum-entry-section"
+                value={filter.entrySection ?? 'ALL'}
+                onChange={(e) =>
+                  setFilter((prev) => ({
+                    ...prev,
+                    entrySection: e.target.value,
+                  }))
+                }
+                className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+              >
+                <option value="ALL">All User Sections</option>
+                {allEntrySections.map((sec) => (
+                  <option key={sec} value={sec}>
+                    {sec}
+                  </option>
+                ))}
+                {hasUnassignedEntrySection && (
+                  <option value="Unassigned">Unassigned</option>
+                )}
+              </select>
+            </div>
+          )}
+        </div>
+
+        {isSectionLocked && lockedSectionName ? (
+          <div className="mt-4 flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs text-blue-950">
+            <Lock className="h-4 w-4 shrink-0 text-blue-700" />
+            <span>
+              Summary scoped strictly to Section: <strong>{lockedSectionName}</strong>
+            </span>
+          </div>
+        ) : (
+          (allEntrySections.length > 0 || hasUnassignedEntrySection) && (
+            <div className="mt-4 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-3.5">
+              <span className="mr-1 text-xs font-semibold text-slate-500">User Section:</span>
+              <button
+                type="button"
+                onClick={() => setFilter((prev) => ({ ...prev, entrySection: 'ALL' }))}
+                className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                  (filter.entrySection ?? 'ALL') === 'ALL'
+                    ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                All Sections
+              </button>
               {allEntrySections.map((sec) => (
-                <option key={sec} value={sec}>
+                <button
+                  key={sec}
+                  type="button"
+                  onClick={() => setFilter((prev) => ({ ...prev, entrySection: sec }))}
+                  className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                    filter.entrySection === sec
+                      ? 'border-blue-700 bg-blue-700 text-white'
+                      : 'border-slate-200 bg-white text-slate-800 hover:border-blue-300 hover:bg-blue-50/40'
+                  }`}
+                >
                   {sec}
-                </option>
+                </button>
               ))}
               {hasUnassignedEntrySection && (
-                <option value="Unassigned">Unassigned</option>
+                <button
+                  type="button"
+                  onClick={() => setFilter((prev) => ({ ...prev, entrySection: 'Unassigned' }))}
+                  className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                    filter.entrySection === 'Unassigned'
+                      ? 'border-slate-800 bg-slate-800 text-white'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Unassigned
+                </button>
               )}
-            </select>
-          </div>
-        </div>
+            </div>
+          )
+        )}
 
         {filter.datePreset === 'custom' && (
           <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:max-w-md">
@@ -1209,20 +1366,22 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
                     { id: 'part', label: 'By Part' },
                     { id: 'date', label: 'Daily Trend' },
                   ] as const
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setChartDimension(tab.id)}
-                    className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      chartDimension === tab.id
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
+                )
+                  .filter((tab) => !isSectionLocked || tab.id !== 'entrySection')
+                  .map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setChartDimension(tab.id)}
+                      className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        chartDimension === tab.id
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
               </div>
             </div>
 
@@ -1416,6 +1575,67 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
               ))}
             </div>
           </section>
+          {/* ADMIN PER-USER SECTION SUMMARY BREAKDOWN */}
+          {!isSectionLocked && entrySectionBreakdown.length > 0 && (
+            <section className="no-print rounded-xl border border-slate-200 bg-white">
+              <div className="border-b border-slate-200 px-5 py-4 sm:px-6">
+                <h3 className="text-base font-semibold text-slate-900">
+                  Per-Section Summary Breakdown
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Quick overview and 1-click Excel export per Floor Section.
+                </p>
+              </div>
+              <div className="divide-y divide-slate-200">
+                {entrySectionBreakdown.map((row) => (
+                  <div
+                    key={row.sectionLabel}
+                    className="flex flex-col gap-3 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-6"
+                  >
+                    <div>
+                      <div className="text-sm font-semibold text-slate-900">
+                        {row.sectionLabel}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-slate-600">
+                        <span>{row.entries} entries</span>
+                        <span>·</span>
+                        <span className="font-semibold text-red-700">
+                          Rejected {row.rejectedQty}
+                        </span>
+                        <span>·</span>
+                        <span className="font-semibold text-amber-700">
+                          Rework {row.reworkQty}
+                        </span>
+                        <span>·</span>
+                        <span className="font-semibold text-slate-900">
+                          Total {row.totalQty}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFilter((prev) => ({ ...prev, entrySection: row.sectionLabel }))
+                        }
+                        className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        Filter
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleExportExcel(row.sectionLabel)}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                      >
+                        <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-700" />
+                        <span>Excel (.xlsx)</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
         </>
       )}
 
@@ -1423,17 +1643,17 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
       <section className="no-print rounded-xl border border-slate-200 bg-white">
         <div className="border-b border-slate-200 px-5 py-4 sm:px-6">
           <h3 className="text-base font-semibold text-slate-900">
-            Saved Summary Snapshots ({savedSnapshots.length})
+            Saved Summary Snapshots ({visibleSnapshots.length})
           </h3>
         </div>
 
-        {savedSnapshots.length === 0 ? (
+        {visibleSnapshots.length === 0 ? (
           <div className="p-6 text-center text-xs text-slate-500">
             No snapshots saved yet.
           </div>
         ) : (
           <div className="divide-y divide-slate-200">
-            {savedSnapshots.map((snap) => (
+            {visibleSnapshots.map((snap) => (
               <div
                 key={snap.id}
                 className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-6"
@@ -1462,14 +1682,16 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
                   >
                     Copy
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onDeleteSnapshot(snap.id)}
-                    className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:bg-red-50 hover:text-red-700 cursor-pointer"
-                    aria-label="Delete snapshot"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                  {!isSectionLocked && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteSnapshot(snap.id)}
+                      className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                      aria-label="Delete snapshot"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}

@@ -388,6 +388,22 @@
           "minLength": 1,
           "maxLength": 120
         },
+        "enteredByInspector": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "enteredByUsername": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "revisedByInspector": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "revisedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
         "createdBy": {
           "type": "string",
           "minLength": 1,
@@ -530,6 +546,10 @@
           "type": "string",
           "maxLength": 120
         },
+        "inspectorName": {
+          "type": "string",
+          "maxLength": 120
+        },
         "role": {
           "type": "string",
           "enum": ["owner", "section"]
@@ -543,7 +563,7 @@
     },
     "SectionAccount": {
       "title": "SectionAccount",
-      "description": "Managed section login credentials metadata inside a workspace.",
+      "description": "Managed section login credentials and inspector identity created by admin.",
       "type": "object",
       "properties": {
         "id": {
@@ -576,6 +596,16 @@
           "minLength": 1,
           "maxLength": 120
         },
+        "inspectorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "accessPassword": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64
+        },
         "active": {
           "type": "boolean"
         },
@@ -605,7 +635,113 @@
         "username",
         "email",
         "sectionName",
+        "inspectorName",
         "active",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChangeRequest": {
+      "title": "ChangeRequest",
+      "description": "Floor user edit or delete request awaiting admin approval.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceOwnerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberUids": {
+          "type": "array"
+        },
+        "noteId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "requestType": {
+          "type": "string",
+          "enum": ["edit", "delete"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "sectionName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "requestedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "requestedByUsername": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "requestedByInspector": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "proposedNote": {
+          "type": "object"
+        },
+        "reviewedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reviewedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "reviewNote": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceOwnerId",
+        "memberUids",
+        "noteId",
+        "requestType",
+        "status",
+        "sectionName",
+        "requestedByUid",
+        "requestedByUsername",
+        "requestedByInspector",
+        "reason",
         "createdBy",
         "createdAt",
         "updatedAt"
@@ -648,6 +784,10 @@
     "/workspaces/{workspaceId}/snapshots/{snapshotId}": {
       "schema": { "$ref": "#/entities/SavedSummarySnapshot" },
       "description": "Saved QC summary report snapshots."
+    },
+    "/workspaces/{workspaceId}/changeRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/ChangeRequest" },
+      "description": "Floor user edit and delete approval requests reviewed by admin."
     }
   }
 }

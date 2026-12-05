@@ -52,6 +52,47 @@ export interface DefectNote {
   affectedQty: number; // Quantity
   dispositionReason: string; // Manual Reason
   responsibleSection: string; // Data-Validated Responsible Section
+  enteredByInspector?: string; // Inspector who created the entry
+  enteredByUsername?: string; // Login username that created the entry
+  enteredByUid?: string; // Firebase UID that created the entry
+  revisedByInspector?: string; // Inspector/Admin who edited another user's entry
+  revisedByUid?: string; // Firebase UID of editor
+  revisedAt?: string; // ISO timestamp of revision
+}
+
+export type ChangeRequestType = 'edit' | 'delete';
+export type ChangeRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface ChangeRequestProposedNote {
+  defectCode: string;
+  inspectionDate: string;
+  sectionName: string;
+  line: string;
+  modelId: string;
+  partId: string;
+  stage: StageType;
+  disposition: DispositionType;
+  affectedQty: number;
+  dispositionReason: string;
+  responsibleSection: string;
+}
+
+export interface ChangeRequestSpec {
+  id: string;
+  noteId: string;
+  requestType: ChangeRequestType;
+  status: ChangeRequestStatus;
+  sectionName: string;
+  requestedByUid: string;
+  requestedByUsername: string;
+  requestedByInspector: string;
+  reason: string;
+  proposedNote?: ChangeRequestProposedNote;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  reviewNote?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface ValidationIssue {

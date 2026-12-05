@@ -31,6 +31,9 @@ import {
   INITIAL_SECTIONS,
 } from './data/seedData';
 import {
+  ChangeRequestProposedNote,
+  ChangeRequestSpec,
+  ChangeRequestType,
   DefectNote,
   PartSpec,
   ProductModel,
@@ -46,10 +49,16 @@ import { CloudUserInfo, SettingsView } from './components/SettingsView';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { GitHubView } from './components/GitHubView';
 import { useIsAIStudio } from './hooks/useIsAIStudio';
-import { sectionsOverlap } from './utils/validation';
+import { isLineEnabledForSection, sectionsOverlap } from './utils/validation';
 import {
   FIREBASE_AUTH_CONSOLE_URL,
+  SECTION_EMAIL_DOMAIN,
+  SUPER_ADMIN_EMAIL,
+  SUPER_ADMIN_USERNAME,
   auth,
+  changeSectionAccountPassword,
+  changeSuperAdminPassword,
+  deleteSectionAuthAccount,
   formatUsernameDisplay,
   onAuthStateChanged,
   provisionSectionAuthAccount,
@@ -62,11 +71,15 @@ import {
   SectionAccountSpec,
   UserWorkspaceLink,
   addDefectNoteToCloud,
+  createChangeRequestInCloud,
   createSectionAccountInCloud,
   deleteDefectNoteFromCloud,
   deleteDefectNotesBatchFromCloud,
   deleteLineFromCloud,
+  deleteModelFromCloud,
+  deletePartFromCloud,
   deleteSectionAccountFromCloud,
+  deleteSectionFromCloud,
   deleteSnapshotFromCloud,
   ensureUserWorkspace,
   getUserWorkspaceLink,
@@ -77,7 +90,9 @@ import {
   saveSnapshotToCloud,
   subscribeToWorkspaceBundle,
   toggleSectionAccountActiveInCloud,
+  updateChangeRequestStatusInCloud,
   updateDefectNoteInCloud,
+  updateSectionAccountDetailsInCloud,
   updateSectionAccountsLineEnabledInCloud,
   updateWorkspaceMembersInCloud,
   updateWorkspaceSectionInCloud,
@@ -95,6 +110,7 @@ const STORAGE_KEYS = {
   lines: 'royal_fan_qc_lines_v1',
   notes: 'linespec_qc_notes_v7',
   snapshots: 'linespec_qc_snapshots_v7',
+  changeRequests: 'royal_fan_qc_change_requests_v1',
   activeSection: 'royal_fan_qc_active_section_v1',
   security: 'royal_fan_qc_security_v1',
   nextSerial: 'royal_fan_qc_next_serial_v1',
@@ -258,6 +274,9 @@ export function App() {
   const [cloudWorkspace, setCloudWorkspace] = useState<CloudWorkspaceDoc | null>(null);
   const [userWorkspaceLink, setUserWorkspaceLink] = useState<UserWorkspaceLink | null>(null);
   const [sectionAccounts, setSectionAccounts] = useState<SectionAccountSpec[]>([]);
+  const [changeRequests, setChangeRequests] = useState<ChangeRequestSpec[]>(() =>
+    loadStored(STORAGE_KEYS.changeRequests, [])
+  );
   const [cloudConnecting, setCloudConnecting] = useState(false);
   const [cloudFatalError, setCloudFatalError] = useState<Error | null>(null);
   const [showCloudModal, setShowCloudModal] = useState(false);
@@ -319,30 +338,36 @@ export function App() {
     cloudUnsubRef.current?.();
     sectionLockRef.current = lockedSectionName;
     setCloudWorkspace(ws);
-    cloudUnsubRef.current = subscribeToWorkspaceBundle(ws.workspaceId, uid, {
-      onWorkspace: (nextWs) => {
-        setCloudWorkspace(nextWs);
-        if (sectionLockRef.current) {
-          setActiveSection(sectionLockRef.current);
-        } else {
-          setActiveSection(nextWs.activeSection);
-        }
-        setNextSerial((prev) => Math.max(prev, nextWs.nextSerial));
-        setSecurity({
-          ...nextWs.security,
-          validationPassword: nextWs.security.settingsPassword,
-          sectionPassword: nextWs.security.settingsPassword,
-        });
+    cloudUnsubRef.current = subscribeToWorkspaceBundle(
+      ws.workspaceId,
+      uid,
+      {
+        onWorkspace: (nextWs) => {
+          setCloudWorkspace(nextWs);
+          if (sectionLockRef.current) {
+            setActiveSection(sectionLockRef.current);
+          } else {
+            setActiveSection(nextWs.activeSection);
+          }
+          setNextSerial((prev) => Math.max(prev, nextWs.nextSerial));
+          setSecurity({
+            ...nextWs.security,
+            validationPassword: nextWs.security.settingsPassword,
+            sectionPassword: nextWs.security.settingsPassword,
+          });
+        },
+        onModels: (list) => setModels(list),
+        onParts: (list) => setParts(list),
+        onSections: (list) => setSections(list),
+        onLines: (list) => setLines(list),
+        onNotes: (list) => setNotes(list),
+        onSnapshots: (list) => setSnapshots(list),
+        onSectionAccounts: (list) => setSectionAccounts(list),
+        onChangeRequests: (list) => setChangeRequests(list),
+        onError: (err) => setCloudFatalError(err),
       },
-      onModels: (list) => setModels(list),
-      onParts: (list) => setParts(list),
-      onSections: (list) => setSections(list),
-      onLines: (list) => setLines(list),
-      onNotes: (list) => setNotes(list),
-      onSnapshots: (list) => setSnapshots(list),
-      onSectionAccounts: (list) => setSectionAccounts(list),
-      onError: (err) => setCloudFatalError(err),
-    });
+      { isOwner: !lockedSectionName && ws.ownerId === uid }
+    );
   };
 
   useEffect(() => {
@@ -386,6 +411,7 @@ export function App() {
             setCloudWorkspace(null);
             setUserWorkspaceLink(null);
             setSectionAccounts([]);
+            setChangeRequests([]);
             sectionLockRef.current = null;
             notify(
               'Access Disabled',
@@ -397,6 +423,36 @@ export function App() {
           setActiveSection(link.sectionName);
           attachWorkspaceStream(verified, firebaseUser.uid, link.sectionName);
           return;
+        }
+
+        if (!link) {
+          const emailLower = (firebaseUser.email || '').trim().toLowerCase();
+          const isProvisionedSectionEmail =
+            emailLower.endsWith(`@${SECTION_EMAIL_DOMAIN}`) &&
+            emailLower !== SUPER_ADMIN_EMAIL;
+          if (isProvisionedSectionEmail) {
+            const ownExistingWs = await verifyWorkspaceMembership(
+              firebaseUser.uid,
+              firebaseUser.uid
+            );
+            if (!isMounted) return;
+            if (!ownExistingWs) {
+              await signOutFirebase();
+              if (!isMounted) return;
+              setCloudUser(null);
+              setCloudWorkspace(null);
+              setUserWorkspaceLink(null);
+              setSectionAccounts([]);
+              setChangeRequests([]);
+              sectionLockRef.current = null;
+              notify(
+                'Access Removed',
+                'This Section User ID was deleted or disabled by Main Office Admin.',
+                'error'
+              );
+              return;
+            }
+          }
         }
 
         let targetWsId = '';
@@ -429,7 +485,24 @@ export function App() {
           const ownerLabel = formatUsernameDisplay(
             firebaseUser.email || firebaseUser.displayName || 'office-admin'
           );
-          await upsertOwnerWorkspaceLink(activeWs.workspaceId, firebaseUser.uid, ownerLabel);
+          const ownerInspector =
+            ownerLabel.toLowerCase() === SUPER_ADMIN_USERNAME
+              ? 'Super Admin'
+              : firebaseUser.displayName?.trim() || ownerLabel;
+          await upsertOwnerWorkspaceLink(
+            activeWs.workspaceId,
+            firebaseUser.uid,
+            ownerLabel,
+            ownerInspector
+          );
+          setUserWorkspaceLink({
+            uid: firebaseUser.uid,
+            workspaceId: activeWs.workspaceId,
+            username: ownerLabel,
+            sectionName: '',
+            inspectorName: ownerInspector,
+            role: 'owner',
+          });
         }
       } catch (err) {
         if (!isMounted) return;
@@ -513,10 +586,15 @@ export function App() {
     username: string,
     password: string,
     sectionName: string,
+    inspectorName: string,
     lineEnabled = true
   ): Promise<string | null> => {
     if (!cloudUser || !cloudWorkspace || cloudWorkspace.ownerId !== cloudUser.uid) {
       return 'Only Main Office Admin can create section logins.';
+    }
+    const cleanInspector = inspectorName.trim();
+    if (cleanInspector.length < 2) {
+      return 'Enter Inspector Name (at least 2 characters).';
     }
     setCloudConnecting(true);
     try {
@@ -524,11 +602,13 @@ export function App() {
       await createSectionAccountInCloud(cloudWorkspace, cloudUser.uid, {
         ...cred,
         sectionName: sectionName.trim(),
+        inspectorName: cleanInspector,
+        accessPassword: password,
         lineEnabled,
       });
       notify(
         'Section Login Created',
-        `@${cred.username} assigned to "${sectionName.trim()}".`,
+        `${cleanInspector} (@${cred.username}) assigned to "${sectionName.trim()}".`,
         'success'
       );
       return null;
@@ -572,6 +652,391 @@ export function App() {
     }
   };
 
+  const handleUpdateSectionAccount = async (
+    accountId: string,
+    updates: { sectionName?: string; inspectorName?: string }
+  ): Promise<string | null> => {
+    if (!cloudUser || !cloudWorkspace || cloudWorkspace.ownerId !== cloudUser.uid) {
+      return 'Only Main Office Admin can edit section accounts.';
+    }
+    setCloudConnecting(true);
+    try {
+      await updateSectionAccountDetailsInCloud(cloudWorkspace, accountId, updates);
+      notify('User Updated', 'Inspector and section details synced to cloud.', 'success');
+      return null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('{') && msg.includes('"operationType"')) {
+        setCloudFatalError(err instanceof Error ? err : new Error(msg));
+        return 'Permission error while updating section account.';
+      }
+      return msg || 'Unable to update user right now.';
+    } finally {
+      setCloudConnecting(false);
+    }
+  };
+
+  const handleChangeSectionAccountPassword = async (
+    accountId: string,
+    currentPassword: string,
+    newPassword: string
+  ): Promise<string | null> => {
+    if (!cloudUser || !cloudWorkspace || cloudWorkspace.ownerId !== cloudUser.uid) {
+      return 'Only Main Office Admin can change Floor User passwords.';
+    }
+    const targetAcc = sectionAccounts.find((a) => a.id === accountId);
+    if (!targetAcc) {
+      return 'Floor User account not found.';
+    }
+    if (newPassword.length < 6) {
+      return 'New password must be at least 6 characters.';
+    }
+    setCloudConnecting(true);
+    try {
+      await changeSectionAccountPassword(
+        targetAcc.email || targetAcc.username,
+        currentPassword,
+        newPassword
+      );
+      await updateSectionAccountDetailsInCloud(cloudWorkspace, accountId, {
+        accessPassword: newPassword,
+      });
+      notify(
+        'Floor User Password Updated',
+        `New password saved for ${targetAcc.inspectorName || targetAcc.username} (@${targetAcc.username}).`,
+        'success'
+      );
+      return null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('{') && msg.includes('"operationType"')) {
+        setCloudFatalError(err instanceof Error ? err : new Error(msg));
+        return 'Permission error while saving updated password.';
+      }
+      const code = (err as { code?: string })?.code || '';
+      if (
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password' ||
+        code === 'auth/invalid-login-credentials'
+      ) {
+        return 'Current password is incorrect for this Floor User ID.';
+      }
+      return mapFirebaseAuthError(err);
+    } finally {
+      setCloudConnecting(false);
+    }
+  };
+
+  const handleChangeSuperAdminPassword = async (
+    currentPassword: string,
+    newPassword: string
+  ): Promise<string | null> => {
+    if (isSectionUser) {
+      return 'Only Main Office Admin can change Super Admin password.';
+    }
+    if (newPassword.length < 6) {
+      return 'New password must be at least 6 characters.';
+    }
+    setCloudConnecting(true);
+    try {
+      await changeSuperAdminPassword(currentPassword, newPassword);
+      notify(
+        'Super Admin Password Updated',
+        'Use your new password next time you sign in as adminqc.',
+        'success'
+      );
+      return null;
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password' ||
+        code === 'auth/invalid-login-credentials'
+      ) {
+        return 'Current Super Admin password is incorrect.';
+      }
+      return mapFirebaseAuthError(err);
+    } finally {
+      setCloudConnecting(false);
+    }
+  };
+
+  const handleRenameSection = async (
+    oldName: string,
+    newName: string
+  ): Promise<string | null> => {
+    if (isSectionUser) {
+      return 'Only Admin can edit sections.';
+    }
+    const cleanOld = oldName.trim();
+    const cleanNew = newName.trim();
+    if (!cleanOld || !cleanNew) {
+      return 'Enter a valid Section Name.';
+    }
+
+    const oldLower = cleanOld.toLowerCase();
+    const replaceSectionList = (list?: string[]): { changed: boolean; next: string[] } => {
+      if (!Array.isArray(list) || list.length === 0) {
+        return { changed: false, next: [] };
+      }
+      let changed = false;
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const raw of list) {
+        const t = raw.trim();
+        if (!t) continue;
+        const replaced = t.toLowerCase() === oldLower ? cleanNew : t;
+        if (replaced !== t) changed = true;
+        const key = replaced.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(replaced);
+        }
+      }
+      return { changed, next: out };
+    };
+
+    const nowIso = new Date().toISOString();
+    const updatedLines: ProductionLineSpec[] = [];
+    const nextLines = lines.map((ln) => {
+      const res = replaceSectionList(ln.sectionNames);
+      if (!res.changed) return ln;
+      const nextLn = { ...ln, sectionNames: res.next, updatedAt: nowIso };
+      updatedLines.push(nextLn);
+      return nextLn;
+    });
+    if (updatedLines.length > 0) setLines(nextLines);
+
+    const updatedModels: ProductModel[] = [];
+    const nextModels = models.map((m) => {
+      const res = replaceSectionList(m.sectionNames);
+      if (!res.changed) return m;
+      const nextM = { ...m, sectionNames: res.next, updatedAt: nowIso };
+      updatedModels.push(nextM);
+      return nextM;
+    });
+    if (updatedModels.length > 0) setModels(nextModels);
+
+    const updatedParts: PartSpec[] = [];
+    const nextParts = parts.map((p) => {
+      const res = replaceSectionList(p.sectionNames);
+      if (!res.changed) return p;
+      const nextP = { ...p, sectionNames: res.next, updatedAt: nowIso };
+      updatedParts.push(nextP);
+      return nextP;
+    });
+    if (updatedParts.length > 0) setParts(nextParts);
+
+    const updatedSections: ResponsibleSectionSpec[] = [];
+    const nextSections = sections.map((s) => {
+      const res = replaceSectionList(s.sectionNames);
+      if (!res.changed) return s;
+      const nextS = { ...s, sectionNames: res.next, updatedAt: nowIso };
+      updatedSections.push(nextS);
+      return nextS;
+    });
+    if (updatedSections.length > 0) setSections(nextSections);
+
+    const updatedNotes: DefectNote[] = [];
+    const nextNotes = notes.map((n) => {
+      if ((n.sectionName ?? '').trim().toLowerCase() !== oldLower) return n;
+      const nextN = { ...n, sectionName: cleanNew };
+      updatedNotes.push(nextN);
+      return nextN;
+    });
+    if (updatedNotes.length > 0) setNotes(nextNotes);
+
+    if (activeSection.trim().toLowerCase() === oldLower) {
+      handleChangeActiveSection(cleanNew);
+    }
+
+    if (cloudUser && cloudWorkspace && cloudWorkspace.ownerId === cloudUser.uid) {
+      setCloudConnecting(true);
+      try {
+        const matchingAccounts = sectionAccounts.filter(
+          (a) => a.sectionName.trim().toLowerCase() === oldLower
+        );
+        for (const acc of matchingAccounts) {
+          await updateSectionAccountDetailsInCloud(cloudWorkspace, acc.id, {
+            sectionName: cleanNew,
+          });
+        }
+        for (const ln of updatedLines) {
+          await saveLineToCloud(cloudWorkspace, cloudUser.uid, ln);
+        }
+        for (const m of updatedModels) {
+          await saveModelToCloud(cloudWorkspace, cloudUser.uid, m);
+        }
+        for (const p of updatedParts) {
+          await savePartToCloud(cloudWorkspace, cloudUser.uid, p);
+        }
+        for (const s of updatedSections) {
+          await saveSectionToCloud(cloudWorkspace, cloudUser.uid, s);
+        }
+        for (const n of updatedNotes) {
+          await updateDefectNoteInCloud(cloudWorkspace, n.id, n);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith('{') && msg.includes('"operationType"')) {
+          setCloudFatalError(err instanceof Error ? err : new Error(msg));
+          return 'Permission error while renaming section.';
+        }
+        return msg || 'Unable to rename section in cloud.';
+      } finally {
+        setCloudConnecting(false);
+      }
+    }
+
+    notify('Section Updated', `"${cleanOld}" updated to "${cleanNew}".`, 'success');
+    return null;
+  };
+
+  const handleDeleteSection = async (sectionName: string): Promise<string | null> => {
+    if (isSectionUser) {
+      return 'Only Admin can delete sections.';
+    }
+    const cleanTarget = sectionName.trim();
+    if (!cleanTarget) {
+      return 'Invalid Section Name.';
+    }
+    const targetLower = cleanTarget.toLowerCase();
+
+    const stripSection = (
+      list?: string[]
+    ): { changed: boolean; becameEmpty: boolean; next: string[] } => {
+      if (!Array.isArray(list) || list.length === 0) {
+        return { changed: false, becameEmpty: false, next: [] };
+      }
+      const hadTarget = list.some((s) => s.trim().toLowerCase() === targetLower);
+      if (!hadTarget) {
+        return { changed: false, becameEmpty: false, next: list };
+      }
+      const next = list.filter((s) => s.trim().toLowerCase() !== targetLower);
+      return { changed: true, becameEmpty: next.length === 0, next };
+    };
+
+    const nowIso = new Date().toISOString();
+    const linesToDelete: ProductionLineSpec[] = [];
+    const linesToUpdate: ProductionLineSpec[] = [];
+    const nextLines: ProductionLineSpec[] = [];
+    for (const ln of lines) {
+      const res = stripSection(ln.sectionNames);
+      if (!res.changed) {
+        nextLines.push(ln);
+      } else if (res.becameEmpty) {
+        linesToDelete.push(ln);
+      } else {
+        const updated = { ...ln, sectionNames: res.next, updatedAt: nowIso };
+        linesToUpdate.push(updated);
+        nextLines.push(updated);
+      }
+    }
+    if (linesToDelete.length > 0 || linesToUpdate.length > 0) {
+      setLines(nextLines);
+    }
+
+    const modelsToUpdate: ProductModel[] = [];
+    const nextModels = models.map((m) => {
+      const res = stripSection(m.sectionNames);
+      if (!res.changed) return m;
+      const updated = { ...m, sectionNames: res.next, updatedAt: nowIso };
+      modelsToUpdate.push(updated);
+      return updated;
+    });
+    if (modelsToUpdate.length > 0) setModels(nextModels);
+
+    const partsToUpdate: PartSpec[] = [];
+    const nextParts = parts.map((p) => {
+      const res = stripSection(p.sectionNames);
+      if (!res.changed) return p;
+      const updated = { ...p, sectionNames: res.next, updatedAt: nowIso };
+      partsToUpdate.push(updated);
+      return updated;
+    });
+    if (partsToUpdate.length > 0) setParts(nextParts);
+
+    const sectionsToUpdate: ResponsibleSectionSpec[] = [];
+    const nextSections = sections.map((s) => {
+      const res = stripSection(s.sectionNames);
+      if (!res.changed) return s;
+      const updated = { ...s, sectionNames: res.next, updatedAt: nowIso };
+      sectionsToUpdate.push(updated);
+      return updated;
+    });
+    if (sectionsToUpdate.length > 0) setSections(nextSections);
+
+    if (activeSection.trim().toLowerCase() === targetLower) {
+      handleChangeActiveSection('');
+    }
+
+    const matchingAccounts = sectionAccounts.filter(
+      (a) => a.sectionName.trim().toLowerCase() === targetLower
+    );
+    if (matchingAccounts.length > 0) {
+      setSectionAccounts((prev) =>
+        prev.filter((a) => a.sectionName.trim().toLowerCase() !== targetLower)
+      );
+    }
+
+    if (cloudUser && cloudWorkspace && cloudWorkspace.ownerId === cloudUser.uid) {
+      setCloudConnecting(true);
+      try {
+        let runningMembers = [...cloudWorkspace.memberUids];
+        for (const acc of matchingAccounts) {
+          await deleteSectionAuthAccount(acc.email || acc.username, acc.accessPassword);
+          await deleteSectionAccountFromCloud(
+            { ...cloudWorkspace, memberUids: runningMembers },
+            cloudUser.uid,
+            acc.id,
+            true
+          );
+          runningMembers = runningMembers.filter((m) => m !== acc.id);
+        }
+        const syncedWs: CloudWorkspaceDoc = {
+          ...cloudWorkspace,
+          memberUids: runningMembers,
+        };
+        if (matchingAccounts.length > 0) {
+          await updateWorkspaceMembersInCloud(syncedWs, cloudUser.uid, runningMembers);
+        }
+        for (const ln of linesToDelete) {
+          await deleteLineFromCloud(syncedWs, ln.id);
+        }
+        for (const ln of linesToUpdate) {
+          await saveLineToCloud(syncedWs, cloudUser.uid, ln);
+        }
+        for (const m of modelsToUpdate) {
+          await saveModelToCloud(syncedWs, cloudUser.uid, m);
+        }
+        for (const p of partsToUpdate) {
+          await savePartToCloud(syncedWs, cloudUser.uid, p);
+        }
+        for (const s of sectionsToUpdate) {
+          await saveSectionToCloud(syncedWs, cloudUser.uid, s);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith('{') && msg.includes('"operationType"')) {
+          setCloudFatalError(err instanceof Error ? err : new Error(msg));
+          return 'Permission error while deleting section.';
+        }
+        return msg || 'Unable to delete section in cloud.';
+      } finally {
+        setCloudConnecting(false);
+      }
+    }
+
+    notify(
+      'Section Deleted',
+      matchingAccounts.length > 0
+        ? `"${cleanTarget}" and ${matchingAccounts.length} linked User ID(s) removed.`
+        : `"${cleanTarget}" removed from Sections.`,
+      'success'
+    );
+    return null;
+  };
+
   const handleToggleSectionAccount = async (
     accountId: string,
     active: boolean
@@ -605,10 +1070,15 @@ export function App() {
       notify('Owner Required', 'Only Main Office Admin can remove section logins.', 'error');
       return;
     }
+    const targetAcc = sectionAccounts.find((a) => a.id === accountId);
+    setSectionAccounts((prev) => prev.filter((a) => a.id !== accountId));
     setCloudConnecting(true);
     try {
+      if (targetAcc) {
+        await deleteSectionAuthAccount(targetAcc.email || targetAcc.username, targetAcc.accessPassword);
+      }
       await deleteSectionAccountFromCloud(cloudWorkspace, cloudUser.uid, accountId);
-      notify('Section Login Removed', 'Operator access revoked.', 'success');
+      notify('Section Login Removed', 'User ID permanently deleted.', 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.startsWith('{') && msg.includes('"operationType"')) {
@@ -620,6 +1090,7 @@ export function App() {
   };
 
   const handleCloudSignOut = async () => {
+    const wasSectionUser = userWorkspaceLink?.role === 'section';
     setCloudConnecting(true);
     try {
       cloudUnsubRef.current?.();
@@ -630,6 +1101,11 @@ export function App() {
       setCloudWorkspace(null);
       setUserWorkspaceLink(null);
       setSectionAccounts([]);
+      setChangeRequests([]);
+      if (wasSectionUser) {
+        setActiveTab('defects');
+        setShowCloudModal(true);
+      }
       notify('Signed Out', 'Switched to local device cache.', 'success');
     } catch {
       notify('Sign-Out Error', 'Unable to sign out right now.', 'error');
@@ -740,6 +1216,10 @@ export function App() {
   }, [snapshots]);
 
   useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.changeRequests, JSON.stringify(changeRequests));
+  }, [changeRequests]);
+
+  useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.activeSection, activeSection);
     } catch {
@@ -808,11 +1288,56 @@ export function App() {
     }
   }, [nextSerial]);
 
+  const isSectionUser = userWorkspaceLink?.role === 'section';
+
+  const activeSectionAccount = useMemo(() => {
+    if (!isSectionUser) return null;
+    return (
+      sectionAccounts.find((a) => a.id === cloudUser?.uid) ||
+      sectionAccounts.find(
+        (a) =>
+          a.sectionName.trim().toLowerCase() ===
+          userWorkspaceLink.sectionName.trim().toLowerCase()
+      ) ||
+      null
+    );
+  }, [isSectionUser, sectionAccounts, cloudUser, userWorkspaceLink]);
+
+  const currentUsername = useMemo(() => {
+    if (userWorkspaceLink?.username?.trim()) return userWorkspaceLink.username.trim();
+    if (cloudUser?.email) return formatUsernameDisplay(cloudUser.email);
+    return isSectionUser ? 'floor-user' : 'admin';
+  }, [userWorkspaceLink, cloudUser, isSectionUser]);
+
+  const currentInspectorName = useMemo(() => {
+    if (userWorkspaceLink?.inspectorName?.trim()) {
+      return userWorkspaceLink.inspectorName.trim();
+    }
+    if (activeSectionAccount?.inspectorName?.trim()) {
+      return activeSectionAccount.inspectorName.trim();
+    }
+    if (currentUsername.toLowerCase() === SUPER_ADMIN_USERNAME) {
+      return 'Super Admin';
+    }
+    if (cloudUser?.displayName?.trim()) {
+      return cloudUser.displayName.trim();
+    }
+    return isSectionUser ? currentUsername : 'Office Admin';
+  }, [userWorkspaceLink, activeSectionAccount, currentUsername, cloudUser, isSectionUser]);
+
   const handleAddNote = (newNote: DefectNote) => {
     const assignedCode = newNote.defectCode?.trim() || undefined;
-    const noteWithCode: DefectNote = assignedCode
-      ? { ...newNote, defectCode: assignedCode }
-      : { ...newNote, defectCode: undefined };
+    const enforcedSection = isSectionUser
+      ? activeSection.trim() || userWorkspaceLink?.sectionName?.trim() || newNote.sectionName
+      : newNote.sectionName;
+    const noteWithCode: DefectNote = {
+      ...newNote,
+      sectionName: enforcedSection,
+      defectCode: assignedCode,
+      enteredByInspector: currentInspectorName,
+      enteredByUsername: currentUsername,
+      ...(cloudUser?.uid ? { enteredByUid: cloudUser.uid } : {}),
+    };
     setNotes((prev) => [noteWithCode, ...prev]);
 
     let nextSerialAfter: number | undefined;
@@ -832,17 +1357,46 @@ export function App() {
   };
 
   const handleUpdateNote = (id: string, patch: Partial<DefectNote>) => {
+    if (isSectionUser) {
+      notify(
+        'Approval Required',
+        'Floor users cannot edit entries directly. Submit an Edit Request for Admin approval.',
+        'error'
+      );
+      return;
+    }
     const existing = notes.find((n) => n.id === id);
-    const merged = existing ? { ...existing, ...patch } : null;
-    setNotes((prev) =>
-      prev.map((n) => (n.id === id ? { ...n, ...patch } : n))
-    );
+    const isDifferentEditor = existing
+      ? Boolean(
+          (existing.enteredByUid && cloudUser?.uid && existing.enteredByUid !== cloudUser.uid) ||
+            (existing.enteredByInspector &&
+              existing.enteredByInspector.trim().toLowerCase() !==
+                currentInspectorName.trim().toLowerCase())
+        )
+      : false;
+    const revisionMeta: Partial<DefectNote> = isDifferentEditor
+      ? {
+          revisedByInspector: currentInspectorName,
+          ...(cloudUser?.uid ? { revisedByUid: cloudUser.uid } : {}),
+          revisedAt: new Date().toISOString(),
+        }
+      : {};
+    const merged = existing ? { ...existing, ...patch, ...revisionMeta } : null;
+    setNotes((prev) => prev.map((n) => (n.id === id ? { ...n, ...patch, ...revisionMeta } : n)));
     if (cloudUser && cloudWorkspace && merged) {
       runCloudTask(() => updateDefectNoteInCloud(cloudWorkspace, id, merged));
     }
   };
 
   const handleDeleteNote = (id: string) => {
+    if (isSectionUser) {
+      notify(
+        'Approval Required',
+        'Floor users cannot delete entries directly. Submit a Delete Request for Admin approval.',
+        'error'
+      );
+      return;
+    }
     setNotes((prev) => prev.filter((n) => n.id !== id));
     if (cloudUser && cloudWorkspace) {
       runCloudTask(() => deleteDefectNoteFromCloud(cloudWorkspace, id));
@@ -850,6 +1404,14 @@ export function App() {
   };
 
   const handleDeleteNotes = (ids: string[]) => {
+    if (isSectionUser) {
+      notify(
+        'Approval Required',
+        'Floor users cannot delete entries directly. Submit a Delete Request for Admin approval.',
+        'error'
+      );
+      return;
+    }
     const idSet = new Set(ids);
     setNotes((prev) => prev.filter((n) => !idSet.has(n.id)));
     if (cloudUser && cloudWorkspace && ids.length > 0) {
@@ -857,7 +1419,190 @@ export function App() {
     }
   };
 
+  const handleSubmitChangeRequest = async (payload: {
+    noteId: string;
+    requestType: ChangeRequestType;
+    reason: string;
+    proposedNote?: ChangeRequestProposedNote;
+  }): Promise<string | null> => {
+    const targetNote = notes.find((n) => n.id === payload.noteId);
+    if (!targetNote) {
+      return 'Target entry was not found.';
+    }
+    const nowIso = new Date().toISOString();
+    const req: ChangeRequestSpec = {
+      id: `creq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      noteId: targetNote.id,
+      requestType: payload.requestType,
+      status: 'pending',
+      sectionName:
+        activeSection.trim() ||
+        userWorkspaceLink?.sectionName?.trim() ||
+        targetNote.sectionName ||
+        '',
+      requestedByUid: cloudUser?.uid || 'floor-user',
+      requestedByUsername: currentUsername,
+      requestedByInspector: currentInspectorName,
+      reason: payload.reason.trim(),
+      ...(payload.requestType === 'edit' && payload.proposedNote
+        ? { proposedNote: payload.proposedNote }
+        : {}),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    setChangeRequests((prev) => [req, ...prev]);
+    if (cloudUser && cloudWorkspace) {
+      try {
+        await createChangeRequestInCloud(cloudWorkspace, cloudUser.uid, req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith('{') && msg.includes('"operationType"')) {
+          setCloudFatalError(err instanceof Error ? err : new Error(msg));
+        }
+        return 'Unable to submit request right now.';
+      }
+    }
+    notify(
+      payload.requestType === 'edit' ? 'Edit Request Sent' : 'Delete Request Sent',
+      'Submitted to Main Office Admin for approval.',
+      'success'
+    );
+    return null;
+  };
+
+  const handleApproveChangeRequest = async (requestId: string): Promise<void> => {
+    if (isSectionUser) {
+      notify('Admin Access Required', 'Only Admin can approve change requests.', 'error');
+      return;
+    }
+    const req = changeRequests.find((r) => r.id === requestId);
+    if (!req || req.status !== 'pending') return;
+    const nowIso = new Date().toISOString();
+
+    if (req.requestType === 'edit' && req.proposedNote) {
+      const existing = notes.find((n) => n.id === req.noteId);
+      if (existing) {
+        const isDifferentUser = Boolean(
+          (existing.enteredByUid && req.requestedByUid && existing.enteredByUid !== req.requestedByUid) ||
+            (existing.enteredByInspector &&
+              existing.enteredByInspector.trim().toLowerCase() !==
+                req.requestedByInspector.trim().toLowerCase())
+        );
+        const mergedNote: DefectNote = {
+          ...existing,
+          defectCode: req.proposedNote.defectCode || undefined,
+          inspectionDate: req.proposedNote.inspectionDate,
+          sectionName: req.proposedNote.sectionName,
+          line: req.proposedNote.line || undefined,
+          modelId: req.proposedNote.modelId,
+          partId: req.proposedNote.partId,
+          stage: req.proposedNote.stage,
+          disposition: req.proposedNote.disposition,
+          affectedQty: req.proposedNote.affectedQty,
+          dispositionReason: req.proposedNote.dispositionReason,
+          responsibleSection: req.proposedNote.responsibleSection,
+          ...(isDifferentUser
+            ? {
+                revisedByInspector: req.requestedByInspector,
+                revisedByUid: req.requestedByUid,
+                revisedAt: nowIso,
+              }
+            : {}),
+        };
+        setNotes((prev) => prev.map((n) => (n.id === existing.id ? mergedNote : n)));
+        if (cloudUser && cloudWorkspace) {
+          runCloudTask(() => updateDefectNoteInCloud(cloudWorkspace, existing.id, mergedNote));
+        }
+      }
+    } else if (req.requestType === 'delete') {
+      setNotes((prev) => prev.filter((n) => n.id !== req.noteId));
+      if (cloudUser && cloudWorkspace) {
+        runCloudTask(() => deleteDefectNoteFromCloud(cloudWorkspace, req.noteId));
+      }
+    }
+
+    setChangeRequests((prev) =>
+      prev.map((r) =>
+        r.id === requestId
+          ? {
+              ...r,
+              status: 'approved',
+              reviewedBy: currentInspectorName,
+              reviewedAt: nowIso,
+              updatedAt: nowIso,
+            }
+          : r
+      )
+    );
+    if (cloudUser && cloudWorkspace) {
+      runCloudTask(() =>
+        updateChangeRequestStatusInCloud(
+          cloudWorkspace,
+          currentInspectorName,
+          requestId,
+          'approved'
+        )
+      );
+    }
+    notify(
+      'Request Approved',
+      req.requestType === 'edit'
+        ? `Entry updated (${req.requestedByInspector}).`
+        : 'Entry deleted after admin approval.',
+      'success'
+    );
+  };
+
+  const handleRejectChangeRequest = async (
+    requestId: string,
+    reviewNote?: string
+  ): Promise<void> => {
+    if (isSectionUser) {
+      notify('Admin Access Required', 'Only Admin can reject change requests.', 'error');
+      return;
+    }
+    const req = changeRequests.find((r) => r.id === requestId);
+    if (!req || req.status !== 'pending') return;
+    const nowIso = new Date().toISOString();
+
+    setChangeRequests((prev) =>
+      prev.map((r) =>
+        r.id === requestId
+          ? {
+              ...r,
+              status: 'rejected',
+              reviewedBy: currentInspectorName,
+              reviewedAt: nowIso,
+              ...(reviewNote ? { reviewNote: reviewNote.trim() } : {}),
+              updatedAt: nowIso,
+            }
+          : r
+      )
+    );
+    if (cloudUser && cloudWorkspace) {
+      runCloudTask(() =>
+        updateChangeRequestStatusInCloud(
+          cloudWorkspace,
+          currentInspectorName,
+          requestId,
+          'rejected',
+          reviewNote
+        )
+      );
+    }
+    notify('Request Rejected', 'Floor user change request was declined.', 'success');
+  };
+
   const handleSaveModel = (model: ProductModel) => {
+    if (isSectionUser) {
+      notify(
+        'Admin Access Required',
+        'Floor users cannot add or edit Models.',
+        'error'
+      );
+      return;
+    }
     setModels((prev) => {
       const exists = prev.some((m) => m.id === model.id);
       if (exists) return prev.map((m) => (m.id === model.id ? model : m));
@@ -896,6 +1641,14 @@ export function App() {
   };
 
   const handleSavePart = (part: PartSpec) => {
+    if (isSectionUser) {
+      notify(
+        'Admin Access Required',
+        'Floor users cannot add or edit Parts.',
+        'error'
+      );
+      return;
+    }
     const matchingModelIds = models
       .filter((m) => sectionsOverlap(m.sectionNames, part.sectionNames))
       .map((m) => m.id);
@@ -915,6 +1668,14 @@ export function App() {
   };
 
   const handleSaveSection = (section: ResponsibleSectionSpec) => {
+    if (isSectionUser) {
+      notify(
+        'Admin Access Required',
+        'Floor users cannot add or edit Responsible Sections.',
+        'error'
+      );
+      return;
+    }
     setSections((prev) => {
       const exists = prev.some((s) => s.id === section.id);
       if (exists) return prev.map((s) => (s.id === section.id ? section : s));
@@ -925,7 +1686,141 @@ export function App() {
     }
   };
 
+  const handleDeleteModel = (modelId: string) => {
+    if (isSectionUser) {
+      notify('Admin Access Required', 'Floor users cannot delete Models.', 'error');
+      return;
+    }
+    const target = models.find((m) => m.id === modelId);
+    setModels((prev) => prev.filter((m) => m.id !== modelId));
+    const nowIso = new Date().toISOString();
+    const partsToSync: PartSpec[] = [];
+    const nextParts = parts.map((p) => {
+      if (!p.compatibleModelIds.includes(modelId)) return p;
+      const updated: PartSpec = {
+        ...p,
+        compatibleModelIds: p.compatibleModelIds.filter((id) => id !== modelId),
+        updatedAt: nowIso,
+      };
+      partsToSync.push(updated);
+      return updated;
+    });
+    if (partsToSync.length > 0) {
+      setParts(nextParts);
+    }
+    if (cloudUser && cloudWorkspace) {
+      runCloudTask(async () => {
+        await deleteModelFromCloud(cloudWorkspace, modelId);
+        for (const p of partsToSync) {
+          await savePartToCloud(cloudWorkspace, cloudUser.uid, p);
+        }
+      });
+    }
+    notify(
+      'Model Deleted',
+      target ? `"${target.name}" removed from Models registry.` : 'Model removed.',
+      'success'
+    );
+  };
+
+  const handleDeletePart = (partId: string) => {
+    if (isSectionUser) {
+      notify('Admin Access Required', 'Floor users cannot delete Parts.', 'error');
+      return;
+    }
+    const target = parts.find((p) => p.id === partId);
+    setParts((prev) => prev.filter((p) => p.id !== partId));
+    if (cloudUser && cloudWorkspace) {
+      runCloudTask(() => deletePartFromCloud(cloudWorkspace, partId));
+    }
+    notify(
+      'Part Deleted',
+      target ? `"${target.name}" removed from Parts registry.` : 'Part removed.',
+      'success'
+    );
+  };
+
+  const handleDeleteSectionItem = async (
+    sectionId: string,
+    alsoDeleteUserIds = false
+  ): Promise<void> => {
+    if (isSectionUser) {
+      notify(
+        'Admin Access Required',
+        'Floor users cannot delete Responsible Sections.',
+        'error'
+      );
+      return;
+    }
+    const target = sections.find((s) => s.id === sectionId);
+    setSections((prev) => prev.filter((s) => s.id !== sectionId));
+    if (cloudUser && cloudWorkspace) {
+      runCloudTask(() => deleteSectionFromCloud(cloudWorkspace, sectionId));
+    }
+    if (alsoDeleteUserIds && target) {
+      const targetLower = target.name.trim().toLowerCase();
+      const matchingAccounts = sectionAccounts.filter(
+        (a) => a.sectionName.trim().toLowerCase() === targetLower
+      );
+      if (matchingAccounts.length > 0) {
+        setSectionAccounts((prev) =>
+          prev.filter((a) => a.sectionName.trim().toLowerCase() !== targetLower)
+        );
+        if (cloudUser && cloudWorkspace && cloudWorkspace.ownerId === cloudUser.uid) {
+          setCloudConnecting(true);
+          try {
+            let runningMembers = [...cloudWorkspace.memberUids];
+            for (const acc of matchingAccounts) {
+              await deleteSectionAuthAccount(
+                acc.email || acc.username,
+                acc.accessPassword
+              );
+              await deleteSectionAccountFromCloud(
+                { ...cloudWorkspace, memberUids: runningMembers },
+                cloudUser.uid,
+                acc.id,
+                true
+              );
+              runningMembers = runningMembers.filter((m) => m !== acc.id);
+            }
+            await updateWorkspaceMembersInCloud(
+              { ...cloudWorkspace, memberUids: runningMembers },
+              cloudUser.uid,
+              runningMembers
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.startsWith('{') && msg.includes('"operationType"')) {
+              setCloudFatalError(err instanceof Error ? err : new Error(msg));
+            }
+          } finally {
+            setCloudConnecting(false);
+          }
+        }
+        notify(
+          'Responsible Section & User IDs Deleted',
+          `"${target.name}" and ${matchingAccounts.length} linked Floor User ID(s) deleted.`,
+          'success'
+        );
+        return;
+      }
+    }
+    notify(
+      'Responsible Section Deleted',
+      target ? `"${target.name}" removed from Responsible Sections.` : 'Section removed.',
+      'success'
+    );
+  };
+
   const handleSaveLine = (line: ProductionLineSpec, previousName?: string) => {
+    if (isSectionUser) {
+      notify(
+        'Admin Access Required',
+        'Floor users cannot add or edit Production Lines.',
+        'error'
+      );
+      return;
+    }
     setLines((prev) => {
       const exists = prev.some((l) => l.id === line.id);
       if (exists) return prev.map((l) => (l.id === line.id ? line : l));
@@ -953,6 +1848,14 @@ export function App() {
   };
 
   const handleDeleteLine = (id: string) => {
+    if (isSectionUser) {
+      notify(
+        'Admin Access Required',
+        'Floor users cannot delete Production Lines.',
+        'error'
+      );
+      return;
+    }
     setLines((prev) => prev.filter((l) => l.id !== id));
     if (cloudUser && cloudWorkspace) {
       runCloudTask(() => deleteLineFromCloud(cloudWorkspace, id));
@@ -968,6 +1871,14 @@ export function App() {
   };
 
   const handleDeleteSnapshot = (id: string) => {
+    if (isSectionUser) {
+      notify(
+        'Admin Access Required',
+        'Floor users cannot delete saved summary snapshots.',
+        'error'
+      );
+      return;
+    }
     setSnapshots((prev) => prev.filter((s) => s.id !== id));
     if (cloudUser && cloudWorkspace) {
       runCloudTask(() => deleteSnapshotFromCloud(cloudWorkspace, id));
@@ -977,6 +1888,14 @@ export function App() {
 
   const handleConfirmResetDefaults = () => {
     setShowResetConfirm(false);
+    if (isSectionUser) {
+      notify(
+        'Admin Access Required',
+        'Floor users cannot restore defaults. Contact Main Office Admin.',
+        'error'
+      );
+      return;
+    }
     if (cloudUser && cloudWorkspace) {
       runCloudTask(async () => {
         for (const line of INITIAL_LINES) {
@@ -1004,36 +1923,53 @@ export function App() {
     notify('Defaults Restored', 'Local workspace reset to AC Line & DC Line.', 'success');
   };
 
-  const isSectionUser = userWorkspaceLink?.role === 'section';
-
-  const activeSectionAccount = useMemo(() => {
-    if (!isSectionUser) return null;
-    return (
-      sectionAccounts.find((a) => a.id === cloudUser?.uid) ||
-      sectionAccounts.find(
-        (a) =>
-          a.sectionName.trim().toLowerCase() ===
-          userWorkspaceLink.sectionName.trim().toLowerCase()
-      ) ||
-      null
-    );
-  }, [isSectionUser, sectionAccounts, cloudUser, userWorkspaceLink]);
-
   const effectiveSecurity = useMemo<SecuritySettings>(() => {
-    if (isSectionUser && activeSectionAccount) {
+    if (isSectionUser) {
+      const secName = activeSectionAccount?.sectionName || activeSection || userWorkspaceLink?.sectionName;
       return {
         ...security,
-        lineEnabled: activeSectionAccount.lineEnabled ?? security.lineEnabled,
+        lineEnabled:
+          activeSectionAccount?.lineEnabled ??
+          isLineEnabledForSection(secName, sectionAccounts, security.lineEnabled),
+      };
+    }
+    if (activeSection.trim()) {
+      return {
+        ...security,
+        lineEnabled: isLineEnabledForSection(
+          activeSection,
+          sectionAccounts,
+          security.lineEnabled
+        ),
       };
     }
     return security;
-  }, [security, isSectionUser, activeSectionAccount]);
+  }, [security, isSectionUser, activeSectionAccount, activeSection, userWorkspaceLink, sectionAccounts]);
 
   const visibleNotesForUser = useMemo(() => {
-    if (!isSectionUser || !activeSection.trim()) return notes;
-    const target = activeSection.trim().toLowerCase();
+    if (!isSectionUser) return notes;
+    const target = (activeSection || userWorkspaceLink?.sectionName || '').trim().toLowerCase();
+    if (!target) return [];
     return notes.filter((n) => (n.sectionName?.trim() || '').toLowerCase() === target);
-  }, [notes, isSectionUser, activeSection]);
+  }, [notes, isSectionUser, activeSection, userWorkspaceLink]);
+
+  const visibleChangeRequests = useMemo(() => {
+    if (!isSectionUser) return changeRequests;
+    const target = (activeSection || userWorkspaceLink?.sectionName || '').trim().toLowerCase();
+    if (!target) {
+      return changeRequests.filter((r) => r.requestedByUid === cloudUser?.uid);
+    }
+    return changeRequests.filter(
+      (r) =>
+        r.requestedByUid === cloudUser?.uid ||
+        r.sectionName.trim().toLowerCase() === target
+    );
+  }, [changeRequests, isSectionUser, activeSection, userWorkspaceLink, cloudUser]);
+
+  const pendingApprovalsCount = useMemo(
+    () => changeRequests.filter((r) => r.status === 'pending').length,
+    [changeRequests]
+  );
 
   const totalRejectedQty = useMemo(
     () =>
@@ -1055,23 +1991,32 @@ export function App() {
     if (!isAIStudio && activeTab === 'github') {
       setActiveTab('defects');
     }
+    if (isSectionUser && (activeTab === 'validation' || activeTab === 'github')) {
+      setActiveTab('defects');
+    }
     if (activeTab !== 'validation') {
       setValidationUnlocked(false);
     }
     if (activeTab !== 'settings') {
       setSettingsUnlocked(false);
     }
-  }, [isAIStudio, activeTab]);
+  }, [isAIStudio, isSectionUser, activeTab]);
 
   const pageTitle =
     activeTab === 'defects'
-      ? 'Defect Notes'
+      ? isSectionUser
+        ? 'Entry'
+        : 'Defect Notes'
       : activeTab === 'summary'
-        ? 'Summary Builder'
+        ? isSectionUser
+          ? 'Summary'
+          : 'Summary Builder'
         : activeTab === 'validation'
           ? 'Models & Parts'
           : activeTab === 'settings'
-            ? 'Settings & Security'
+            ? isSectionUser
+              ? 'Cloud Setting'
+              : 'Settings & Security'
             : 'GitHub & Workflow';
 
   return (
@@ -1109,14 +2054,14 @@ export function App() {
           >
             <span className="flex items-center gap-2.5 whitespace-nowrap">
               <ClipboardList className="h-4 w-4 shrink-0" />
-              <span>Defect Notes</span>
+              <span>{isSectionUser ? 'Entry' : 'Defect Notes'}</span>
             </span>
             <span
               className={`font-mono text-xs tabular-nums ${
                 activeTab === 'defects' ? 'text-blue-100' : 'text-slate-400'
               }`}
             >
-              {notes.length}
+              {visibleNotesForUser.length}
             </span>
           </button>
 
@@ -1131,7 +2076,7 @@ export function App() {
           >
             <span className="flex items-center gap-2.5 whitespace-nowrap">
               <BarChart3 className="h-4 w-4 shrink-0" />
-              <span>Summary Builder</span>
+              <span>{isSectionUser ? 'Summary' : 'Summary Builder'}</span>
             </span>
             <span
               className={`font-mono text-xs tabular-nums ${
@@ -1142,27 +2087,29 @@ export function App() {
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('validation')}
-            className={`flex min-h-[44px] w-full items-center justify-between rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
-              activeTab === 'validation'
-                ? 'bg-blue-700 text-white shadow-xs'
-                : 'text-slate-300 hover:bg-white/10 hover:text-white'
-            }`}
-          >
-            <span className="flex items-center gap-2.5 whitespace-nowrap">
-              <ShieldCheck className="h-4 w-4 shrink-0" />
-              <span>Models &amp; Parts</span>
-            </span>
-            <span
-              className={`font-mono text-xs tabular-nums ${
-                activeTab === 'validation' ? 'text-blue-100' : 'text-slate-400'
+          {!isSectionUser && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('validation')}
+              className={`flex min-h-[44px] w-full items-center justify-between rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+                activeTab === 'validation'
+                  ? 'bg-blue-700 text-white shadow-xs'
+                  : 'text-slate-300 hover:bg-white/10 hover:text-white'
               }`}
             >
-              {models.length}/{parts.length}/{sections.length}
-            </span>
-          </button>
+              <span className="flex items-center gap-2.5 whitespace-nowrap">
+                <ShieldCheck className="h-4 w-4 shrink-0" />
+                <span>Models &amp; Parts</span>
+              </span>
+              <span
+                className={`font-mono text-xs tabular-nums ${
+                  activeTab === 'validation' ? 'text-blue-100' : 'text-slate-400'
+                }`}
+              >
+                {models.length}/{parts.length}/{sections.length}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -1174,19 +2121,23 @@ export function App() {
             }`}
           >
             <span className="flex items-center gap-2.5 whitespace-nowrap">
-              <Settings className="h-4 w-4 shrink-0" />
-              <span>Settings</span>
+              {isSectionUser ? (
+                <Cloud className="h-4 w-4 shrink-0" />
+              ) : (
+                <Settings className="h-4 w-4 shrink-0" />
+              )}
+              <span>{isSectionUser ? 'Cloud Setting' : 'Settings'}</span>
             </span>
             <span
               className={`text-[11px] font-medium ${
                 activeTab === 'settings' ? 'text-blue-100' : 'text-slate-400'
               }`}
             >
-              PIN/Lock
+              {isSectionUser ? (cloudUser ? 'Online' : 'Login') : 'PIN/Lock'}
             </span>
           </button>
 
-          {isAIStudio && (
+          {isAIStudio && !isSectionUser && (
             <button
               type="button"
               onClick={() => setActiveTab('github')}
@@ -1226,6 +2177,14 @@ export function App() {
                 {totalReworkQty}
               </span>
             </div>
+            {!isSectionUser && pendingApprovalsCount > 0 && (
+              <div className="flex justify-between border-t border-white/10 pt-2 tabular-nums">
+                <span className="text-amber-200">Pending Approvals</span>
+                <span className="font-mono font-bold text-amber-300">
+                  {pendingApprovalsCount}
+                </span>
+              </div>
+            )}
           </div>
 
           <button
@@ -1238,26 +2197,28 @@ export function App() {
               <span className="truncate">
                 {cloudUser
                   ? userWorkspaceLink?.role === 'section'
-                    ? `Section: ${userWorkspaceLink.sectionName}`
+                    ? `${currentInspectorName} · ${userWorkspaceLink.sectionName}`
                     : formatUsernameDisplay(
                         userWorkspaceLink?.username ||
                           cloudUser.email ||
                           cloudUser.displayName ||
                           'Office Cloud'
                       )
-                  : 'Section / Cloud Login'}
+                  : 'Sign In'}
               </span>
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setShowResetConfirm(true)}
-            className="flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 hover:text-white cursor-pointer"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span>Reset Defaults</span>
-          </button>
+          {!isSectionUser && (
+            <button
+              type="button"
+              onClick={() => setShowResetConfirm(true)}
+              className="flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 hover:text-white cursor-pointer"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Reset Defaults</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -1393,10 +2354,16 @@ export function App() {
                 isSectionLocked={isSectionUser}
                 sectionAccounts={sectionAccounts}
                 security={effectiveSecurity}
+                currentUserUid={cloudUser?.uid}
+                currentInspectorName={currentInspectorName}
+                changeRequests={visibleChangeRequests}
                 onAddNote={handleAddNote}
                 onUpdateNote={handleUpdateNote}
                 onDeleteNote={handleDeleteNote}
                 onDeleteNotes={handleDeleteNotes}
+                onSubmitChangeRequest={handleSubmitChangeRequest}
+                onApproveChangeRequest={handleApproveChangeRequest}
+                onRejectChangeRequest={handleRejectChangeRequest}
                 onNotify={notify}
               />
             )}
@@ -1407,6 +2374,7 @@ export function App() {
                 parts={parts}
                 sections={sections}
                 lines={lines}
+                lineEnabled={effectiveSecurity.lineEnabled}
                 notes={visibleNotesForUser}
                 activeSection={activeSection}
                 isSectionLocked={isSectionUser}
@@ -1418,7 +2386,7 @@ export function App() {
               />
             )}
 
-            {activeTab === 'validation' && (
+            {!isSectionUser && activeTab === 'validation' && (
               <ValidationCatalogView
                 models={models}
                 parts={parts}
@@ -1431,18 +2399,23 @@ export function App() {
                 userRole={userWorkspaceLink?.role}
                 validationLockEnabled={security.validationLockEnabled}
                 validationPassword={security.settingsPassword}
+                pinEnabled={security.pinEnabled}
+                editDeletePin={security.editDeletePin}
                 isUnlocked={validationUnlocked}
                 onUnlock={() => setValidationUnlocked(true)}
                 onLock={() => setValidationUnlocked(false)}
                 onSaveModel={handleSaveModel}
                 onSavePart={handleSavePart}
                 onSaveSection={handleSaveSection}
+                onDeleteModel={handleDeleteModel}
+                onDeletePart={handleDeletePart}
+                onDeleteSection={handleDeleteSectionItem}
               />
             )}
 
             {activeTab === 'settings' && (
               <SettingsView
-                security={security}
+                security={isSectionUser ? effectiveSecurity : security}
                 activeSection={activeSection}
                 sections={sections}
                 lines={lines}
@@ -1465,6 +2438,11 @@ export function App() {
                 onUsernameSignIn={handleUsernameSignIn}
                 onCreateSectionAccount={handleCreateSectionAccount}
                 onToggleSectionAccount={handleToggleSectionAccount}
+                onUpdateSectionAccount={handleUpdateSectionAccount}
+                onChangeSectionAccountPassword={handleChangeSectionAccountPassword}
+                onChangeSuperAdminPassword={handleChangeSuperAdminPassword}
+                onRenameSection={handleRenameSection}
+                onDeleteSection={handleDeleteSection}
                 onUpdateSectionAccountsLineEnabled={handleUpdateSectionAccountsLineEnabled}
                 onDeleteSectionAccount={handleDeleteSectionAccount}
                 onCloudSignOut={handleCloudSignOut}
@@ -1502,7 +2480,7 @@ export function App() {
       <nav
         aria-label="Mobile navigation"
         className={`no-print fixed bottom-0 left-0 right-0 z-40 grid h-16 ${
-          isAIStudio ? 'grid-cols-5' : 'grid-cols-4'
+          isSectionUser ? 'grid-cols-3' : isAIStudio ? 'grid-cols-5' : 'grid-cols-4'
         } border-t border-slate-200 bg-white/95 backdrop-blur-md md:hidden`}
       >
         <button
@@ -1518,7 +2496,7 @@ export function App() {
             <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-blue-700" />
           )}
           <ClipboardList className="h-5 w-5" />
-          <span className="whitespace-nowrap">Defects</span>
+          <span className="whitespace-nowrap">{isSectionUser ? 'Entry' : 'Defects'}</span>
         </button>
 
         <button
@@ -1537,21 +2515,23 @@ export function App() {
           <span className="whitespace-nowrap">Summary</span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => setActiveTab('validation')}
-          className={`relative flex min-h-[44px] flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
-            activeTab === 'validation'
-              ? 'bg-blue-50/70 text-blue-700'
-              : 'text-slate-500 hover:text-slate-900'
-          }`}
-        >
-          {activeTab === 'validation' && (
-            <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-blue-700" />
-          )}
-          <ShieldCheck className="h-5 w-5" />
-          <span className="whitespace-nowrap">Validation</span>
-        </button>
+        {!isSectionUser && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('validation')}
+            className={`relative flex min-h-[44px] flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+              activeTab === 'validation'
+                ? 'bg-blue-50/70 text-blue-700'
+                : 'text-slate-500 hover:text-slate-900'
+            }`}
+          >
+            {activeTab === 'validation' && (
+              <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-blue-700" />
+            )}
+            <ShieldCheck className="h-5 w-5" />
+            <span className="whitespace-nowrap">Validation</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -1565,11 +2545,11 @@ export function App() {
           {activeTab === 'settings' && (
             <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-blue-700" />
           )}
-          <Settings className="h-5 w-5" />
-          <span className="whitespace-nowrap">Settings</span>
+          {isSectionUser ? <Cloud className="h-5 w-5" /> : <Settings className="h-5 w-5" />}
+          <span className="whitespace-nowrap">{isSectionUser ? 'Cloud Setting' : 'Settings'}</span>
         </button>
 
-        {isAIStudio && (
+        {isAIStudio && !isSectionUser && (
           <button
             type="button"
             onClick={() => setActiveTab('github')}
@@ -1689,10 +2669,10 @@ export function App() {
                 <Cloud className="h-5 w-5 text-blue-700 shrink-0" />
                 <div>
                   <h2 id="cloud-modal-title" className="text-base font-bold text-slate-900">
-                    Multi-Section Cloud Sync
+                    Sign In — Defect Note Database
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Real-time Defect Note Database (no Google needed for floor phones)
+                    Sign in only. Floor User IDs are created by Admin.
                   </p>
                 </div>
               </div>
@@ -1746,7 +2726,7 @@ export function App() {
                       htmlFor="modal-auth-username"
                       className="block text-xs font-semibold text-slate-700"
                     >
-                      Section Username
+                      User ID / Username
                     </label>
                     <input
                       id="modal-auth-username"
@@ -1757,7 +2737,7 @@ export function App() {
                         setModalAuthError(null);
                         setModalUsername(e.target.value);
                       }}
-                      placeholder="e.g. winding, assembly, tqc"
+                      placeholder="e.g. adminqc, winding, assembly"
                       className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                     />
                   </div>

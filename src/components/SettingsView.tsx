@@ -2,13 +2,16 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   CheckCircle2,
+  ChevronRight,
   Cloud,
   Copy,
   ExternalLink,
   Eye,
   EyeOff,
+  FolderPlus,
   Info,
   KeyRound,
+  Layers,
   Link2,
   Lock,
   LogIn,
@@ -16,9 +19,9 @@ import {
   Monitor,
   Pencil,
   Plus,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
-  Tag,
   Trash2,
   Unlock,
   UserPlus,
@@ -44,7 +47,7 @@ import {
   sectionsOverlap,
 } from '../utils/validation';
 
-type SettingsSectionTab = 'cloud' | 'lines' | 'department' | 'pin' | 'passwords' | 'system';
+type SecurityModalTab = 'cloud' | 'sharedLines' | 'pin' | 'passwords' | 'system';
 
 export interface CloudUserInfo {
   uid: string;
@@ -78,9 +81,25 @@ interface SettingsViewProps {
     username: string,
     password: string,
     sectionName: string,
+    inspectorName: string,
     lineEnabled?: boolean
   ) => Promise<string | null>;
   onToggleSectionAccount: (accountId: string, active: boolean) => Promise<void>;
+  onUpdateSectionAccount?: (
+    accountId: string,
+    updates: { sectionName?: string; inspectorName?: string }
+  ) => Promise<string | null>;
+  onChangeSectionAccountPassword?: (
+    accountId: string,
+    currentPassword: string,
+    newPassword: string
+  ) => Promise<string | null>;
+  onChangeSuperAdminPassword?: (
+    currentPassword: string,
+    newPassword: string
+  ) => Promise<string | null>;
+  onRenameSection?: (oldName: string, newName: string) => Promise<string | null>;
+  onDeleteSection?: (sectionName: string) => Promise<string | null>;
   onUpdateSectionAccountsLineEnabled: (
     accountIds: string[],
     lineEnabled: boolean
@@ -116,6 +135,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUsernameSignIn,
   onCreateSectionAccount,
   onToggleSectionAccount,
+  onUpdateSectionAccount,
+  onChangeSectionAccountPassword,
+  onChangeSuperAdminPassword,
+  onRenameSection,
+  onDeleteSection,
   onUpdateSectionAccountsLineEnabled,
   onDeleteSectionAccount,
   onCloudSignOut,
@@ -123,59 +147,90 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUseOwnWorkspace,
   onUpdateWorkspaceMembers,
 }) => {
-  const [settingsTab, setSettingsTab] = useState<SettingsSectionTab>('cloud');
-  const [sectionDraft, setSectionDraft] = useState(activeSection);
+  const isSectionUser = userWorkspaceLink?.role === 'section';
 
-  // Cloud Sync & Multi-Section Auth UI state
+  // Section Directory / Modals state
+  const [sectionSearch, setSectionSearch] = useState('');
+  const [selectedSectionModal, setSelectedSectionModal] = useState<string | null>(null);
+  const [showCreateSectionModal, setShowCreateSectionModal] = useState(false);
+  const [editingSectionTarget, setEditingSectionTarget] = useState<string | null>(null);
+  const [editSectionDraft, setEditSectionDraft] = useState('');
+  const [editSectionError, setEditSectionError] = useState<string | null>(null);
+  const [deletingSectionTarget, setDeletingSectionTarget] = useState<string | null>(null);
+  const [deleteSectionPin, setDeleteSectionPin] = useState('');
+  const [deleteSectionError, setDeleteSectionError] = useState<string | null>(null);
+
+  // Create Section Modal state
+  const [createSecName, setCreateSecName] = useState('');
+  const [createSecInspector, setCreateSecInspector] = useState('');
+  const [createSecUsername, setCreateSecUsername] = useState('');
+  const [createSecPassword, setCreateSecPassword] = useState('');
+  const [createSecLineEnabled, setCreateSecLineEnabled] = useState(true);
+  const [showCreateSecPass, setShowCreateSecPass] = useState(false);
+  const [createSecError, setCreateSecError] = useState<string | null>(null);
+
+  // Add User inside Selected Section Window state
+  const [addUserInspector, setAddUserInspector] = useState('');
+  const [addUserUsername, setAddUserUsername] = useState('');
+  const [addUserPassword, setAddUserPassword] = useState('');
+  const [showAddUserPass, setShowAddUserPass] = useState(false);
+  const [addUserError, setAddUserError] = useState<string | null>(null);
+
+  // Inline Edit User Inspector inside Selected Section Window
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
+  const [editingAccountInspector, setEditingAccountInspector] = useState('');
+
+  // Inline Change Floor User Password inside Selected Section Window
+  const [passwordAccountId, setPasswordAccountId] = useState<string | null>(null);
+  const [floorCurrentPass, setFloorCurrentPass] = useState('');
+  const [floorNewPass, setFloorNewPass] = useState('');
+  const [floorConfirmPass, setFloorConfirmPass] = useState('');
+  const [showFloorPassFields, setShowFloorPassFields] = useState(false);
+  const [floorPassError, setFloorPassError] = useState<string | null>(null);
+
+  // Lines state inside Selected Section Window & Shared Lines
+  const [sectionNewLineName, setSectionNewLineName] = useState('');
+  const [sectionLineError, setSectionLineError] = useState<string | null>(null);
+  const [editingLineId, setEditingLineId] = useState<string | null>(null);
+  const [editingLineName, setEditingLineName] = useState('');
+
+  // Security & Cloud Window state
+  const [showSecurityCloudModal, setShowSecurityCloudModal] = useState(false);
+  const [securityModalTab, setSecurityModalTab] = useState<SecurityModalTab>('cloud');
+
+  // Cloud Auth state inside Security & Cloud Modal
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPass, setShowLoginPass] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-
-  const [newSecName, setNewSecName] = useState('');
-  const [newSecUsername, setNewSecUsername] = useState('');
-  const [newSecPassword, setNewSecPassword] = useState('');
-  const [newSecLineEnabled, setNewSecLineEnabled] = useState(true);
-  const [showNewSecPass, setShowNewSecPass] = useState(false);
-  const [sectionCreateError, setSectionCreateError] = useState<string | null>(null);
   const [showAdvancedCloud, setShowAdvancedCloud] = useState(false);
-
   const [targetWorkspaceInput, setTargetWorkspaceInput] = useState('');
   const [newMemberUidInput, setNewMemberUidInput] = useState('');
   const [cloudActionError, setCloudActionError] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<'ws' | 'uid' | null>(null);
 
-  useEffect(() => {
-    setSectionDraft(activeSection);
-  }, [activeSection]);
-
-  // Line Settings state
-  const isSectionUser = userWorkspaceLink?.role === 'section';
-  const [lineSettingsSectionFilter, setLineSettingsSectionFilter] = useState<string>(() =>
-    userWorkspaceLink?.role === 'section' && activeSection.trim() ? activeSection.trim() : 'ALL'
-  );
-  const [newLineName, setNewLineName] = useState('');
-  const [newLineSectionNames, setNewLineSectionNames] = useState<string[]>(() =>
-    userWorkspaceLink?.role === 'section' && activeSection.trim() ? [activeSection.trim()] : []
-  );
-  const [customLineSectionInput, setCustomLineSectionInput] = useState('');
-  const [lineFormError, setLineFormError] = useState<string | null>(null);
-  const [editingLineId, setEditingLineId] = useState<string | null>(null);
-  const [editingLineName, setEditingLineName] = useState('');
-  const [editingLineSectionNames, setEditingLineSectionNames] = useState<string[]>([]);
-  const [editingLineCustomSection, setEditingLineCustomSection] = useState('');
+  // Shared Lines state inside Security & Cloud Modal
+  const [sharedNewLineName, setSharedNewLineName] = useState('');
+  const [sharedLineError, setSharedLineError] = useState<string | null>(null);
 
   // Master Settings Tab Lock Gate state
   const [settingsUnlockInput, setSettingsUnlockInput] = useState('');
   const [settingsUnlockError, setSettingsUnlockError] = useState<string | null>(null);
   const [showSettingsUnlockPass, setShowSettingsUnlockPass] = useState(false);
 
-  // Unified Security Password change state (applies to Settings Tab & Validation Tab)
+  // Unified Security Password change state
   const [currentMasterPass, setCurrentMasterPass] = useState('');
   const [newMasterPass, setNewMasterPass] = useState('');
   const [confirmMasterPass, setConfirmMasterPass] = useState('');
   const [showMasterPassFields, setShowMasterPassFields] = useState(false);
   const [masterPassError, setMasterPassError] = useState<string | null>(null);
+
+  // Super Admin Login Password change state
+  const [superAdminCurrentPass, setSuperAdminCurrentPass] = useState('');
+  const [superAdminNewPass, setSuperAdminNewPass] = useState('');
+  const [superAdminConfirmPass, setSuperAdminConfirmPass] = useState('');
+  const [showSuperAdminPassFields, setShowSuperAdminPassFields] = useState(false);
+  const [superAdminPassError, setSuperAdminPassError] = useState<string | null>(null);
 
   // Edit / Delete 4-digit PIN state
   const [currentPin, setCurrentPin] = useState('');
@@ -191,8 +246,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [toggleSecretInput, setToggleSecretInput] = useState('');
   const [toggleSecretError, setToggleSecretError] = useState<string | null>(null);
 
+  // Floor user search inside Cloud Setting
+  const [floorModelSearch, setFloorModelSearch] = useState('');
+
+  useEffect(() => {
+    if (isSectionUser) {
+      setSelectedSectionModal(null);
+      setShowCreateSectionModal(false);
+      setEditingSectionTarget(null);
+      setDeletingSectionTarget(null);
+      setShowSecurityCloudModal(false);
+    }
+  }, [isSectionUser]);
+
   const unifiedPassword = security.settingsPassword;
-  const settingsAccessOpen = !security.settingsLockEnabled || isSettingsUnlocked;
+  const settingsAccessOpen = isSectionUser || !security.settingsLockEnabled || isSettingsUnlocked;
+  const isOwnerAccount = Boolean(
+    cloudUser && cloudWorkspace && cloudWorkspace.ownerId === cloudUser.uid
+  );
 
   const loginSectionNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -219,50 +290,88 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
   }, [sectionAccounts, activeSection, lines, models, parts, sections]);
 
-  const effectiveLineSettingsSection =
-    isSectionUser && activeSection.trim() ? activeSection.trim() : lineSettingsSectionFilter;
+  const filteredSectionsList = useMemo(() => {
+    const q = sectionSearch.trim().toLowerCase();
+    if (!q) return loginSectionNames;
+    return loginSectionNames.filter((s) => s.toLowerCase().includes(q));
+  }, [loginSectionNames, sectionSearch]);
 
-  const filteredLines = useMemo(() => {
-    if (effectiveLineSettingsSection === 'ALL') return lines;
-    if (effectiveLineSettingsSection === '__SHARED__') {
-      return lines.filter((l) => normalizeSectionNames(l.sectionNames).length === 0);
-    }
-    return lines.filter((l) => matchesSectionScope(l.sectionNames, effectiveLineSettingsSection));
-  }, [lines, effectiveLineSettingsSection]);
-
-  const sharedLinesCount = useMemo(
-    () => lines.filter((l) => normalizeSectionNames(l.sectionNames).length === 0).length,
+  const sharedLines = useMemo(
+    () => lines.filter((l) => normalizeSectionNames(l.sectionNames).length === 0),
     [lines]
   );
 
-  const selectedScopeAccounts = useMemo(() => {
-    if (
-      effectiveLineSettingsSection === 'ALL' ||
-      effectiveLineSettingsSection === '__SHARED__'
-    ) {
-      return [];
-    }
-    const target = effectiveLineSettingsSection.toLowerCase();
+  // Selected Section Modal computed values
+  const modalSectionAccounts = useMemo(() => {
+    if (!selectedSectionModal) return [];
+    const target = selectedSectionModal.trim().toLowerCase();
     return sectionAccounts.filter((a) => a.sectionName.trim().toLowerCase() === target);
-  }, [sectionAccounts, effectiveLineSettingsSection]);
+  }, [selectedSectionModal, sectionAccounts]);
 
-  const isSelectedScopeLineEnabled = useMemo(() => {
-    if (selectedScopeAccounts.length > 0) {
-      return selectedScopeAccounts[0].lineEnabled ?? security.lineEnabled;
+  const modalSectionLineEnabled = useMemo(() => {
+    if (modalSectionAccounts.length > 0) {
+      return modalSectionAccounts[0].lineEnabled ?? security.lineEnabled;
     }
     return security.lineEnabled;
-  }, [selectedScopeAccounts, security.lineEnabled]);
+  }, [modalSectionAccounts, security.lineEnabled]);
 
-  const isOwnerAccount =
-    Boolean(cloudUser && cloudWorkspace && cloudWorkspace.ownerId === cloudUser.uid);
+  const modalSectionLines = useMemo(() => {
+    if (!selectedSectionModal) return [];
+    return lines.filter((l) => matchesSectionScope(l.sectionNames, selectedSectionModal));
+  }, [lines, selectedSectionModal]);
 
-  const handleSelectLineSectionScope = (scope: string) => {
-    setLineSettingsSectionFilter(scope);
-    if (scope === 'ALL' || scope === '__SHARED__') {
-      setNewLineSectionNames([]);
-    } else {
-      setNewLineSectionNames([scope]);
-    }
+  // Floor User Cloud Setting computed values
+  const floorSectionName =
+    activeSection.trim() || userWorkspaceLink?.sectionName?.trim() || '';
+
+  const floorScopedModels = useMemo(() => {
+    const base = floorSectionName
+      ? models.filter((m) => matchesSectionScope(m.sectionNames, floorSectionName))
+      : models;
+    const q = floorModelSearch.trim().toLowerCase();
+    const filtered = q ? base.filter((m) => m.name.toLowerCase().includes(q)) : base;
+    return [...filtered].sort((a, b) => {
+      if (a.status !== b.status) return a.status === 'Active' ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [models, floorSectionName, floorModelSearch]);
+
+  const floorScopedParts = useMemo(() => {
+    const base = floorSectionName
+      ? parts.filter((p) => matchesSectionScope(p.sectionNames, floorSectionName))
+      : parts;
+    return base.filter((p) => p.active);
+  }, [parts, floorSectionName]);
+
+  const openSectionWindow = (sectionName: string) => {
+    setSelectedSectionModal(sectionName);
+    setAddUserInspector('');
+    setAddUserUsername('');
+    setAddUserPassword('');
+    setAddUserError(null);
+    setSectionNewLineName('');
+    setSectionLineError(null);
+    setEditingLineId(null);
+    setEditingLineName('');
+    setEditingAccountId(null);
+    setEditingAccountInspector('');
+    setPasswordAccountId(null);
+    setFloorCurrentPass('');
+    setFloorNewPass('');
+    setFloorConfirmPass('');
+    setFloorPassError(null);
+  };
+
+  const openEditSectionWindow = (sectionName: string) => {
+    setEditingSectionTarget(sectionName);
+    setEditSectionDraft(sectionName);
+    setEditSectionError(null);
+  };
+
+  const openDeleteSectionWindow = (sectionName: string) => {
+    setDeletingSectionTarget(sectionName);
+    setDeleteSectionPin('');
+    setDeleteSectionError(null);
   };
 
   const handleUnlockSettingsTab = (e: React.FormEvent) => {
@@ -273,19 +382,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
     setSettingsUnlockError(null);
     setSettingsUnlockInput('');
-    setSectionDraft(activeSection);
     onUnlockSettings();
-    onNotify?.('Settings Unlocked', 'Line, Department, PIN & Password controls are open.', 'success');
+    onNotify?.('Settings Unlocked', 'Section controls are open.', 'success');
   };
 
-  const handleAddLine = (e: React.FormEvent) => {
+  const handleAddLineForScope = (
+    e: React.FormEvent,
+    lineName: string,
+    targetSections: string[],
+    onReset: () => void,
+    onError: (msg: string | null) => void
+  ) => {
     e.preventDefault();
-    const trimmed = newLineName.trim();
+    if (isSectionUser) return;
+    const trimmed = lineName.trim();
     if (!trimmed) {
-      setLineFormError('Enter a Line name (e.g. AC Line, DC Line).');
+      onError('Enter a Line name (e.g. AC Line, DC Line).');
       return;
     }
-    const cleanSections = normalizeSectionNames(newLineSectionNames);
+    const cleanSections = normalizeSectionNames(targetSections);
     const duplicate = lines.find(
       (l) =>
         l.name.toLowerCase() === trimmed.toLowerCase() &&
@@ -296,10 +411,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         normalizeSectionNames(duplicate.sectionNames).length > 0
           ? normalizeSectionNames(duplicate.sectionNames).join(', ')
           : 'All Sections';
-      setLineFormError(`Line "${trimmed}" already exists in ${scopeLabel}.`);
+      onError(`Line "${trimmed}" already exists in ${scopeLabel}.`);
       return;
     }
-    setLineFormError(null);
+    onError(null);
     onSaveLine({
       id: `line-${Date.now().toString().slice(-6)}`,
       name: trimmed,
@@ -307,7 +422,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       sectionNames: cleanSections,
       updatedAt: new Date().toISOString(),
     });
-    setNewLineName('');
+    onReset();
     onNotify?.(
       'Line Added',
       cleanSections.length > 0
@@ -317,13 +432,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     );
   };
 
-  const handleSaveEditedLine = (line: ProductionLineSpec) => {
+  const handleSaveEditedLineName = (line: ProductionLineSpec) => {
+    if (isSectionUser) return;
     const trimmed = editingLineName.trim();
     if (!trimmed) {
-      setLineFormError('Line name cannot be empty.');
+      setSectionLineError('Line name cannot be empty.');
+      setSharedLineError('Line name cannot be empty.');
       return;
     }
-    const cleanSections = normalizeSectionNames(editingLineSectionNames);
+    const cleanSections = normalizeSectionNames(line.sectionNames);
     const duplicate = lines.find(
       (l) =>
         l.id !== line.id &&
@@ -331,46 +448,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         sectionsOverlap(l.sectionNames, cleanSections)
     );
     if (duplicate) {
-      const scopeLabel =
-        normalizeSectionNames(duplicate.sectionNames).length > 0
-          ? normalizeSectionNames(duplicate.sectionNames).join(', ')
-          : 'All Sections';
-      setLineFormError(`Line "${trimmed}" already exists in ${scopeLabel}.`);
+      const msg = `Line "${trimmed}" already exists in this scope.`;
+      setSectionLineError(msg);
+      setSharedLineError(msg);
       return;
     }
-    setLineFormError(null);
+    setSectionLineError(null);
+    setSharedLineError(null);
     onSaveLine(
       {
         ...line,
         name: trimmed,
-        sectionNames: cleanSections,
         updatedAt: new Date().toISOString(),
       },
       line.name
     );
     setEditingLineId(null);
     setEditingLineName('');
-    setEditingLineSectionNames([]);
     onNotify?.('Line Updated', `Updated to "${trimmed}".`, 'success');
-  };
-
-  const handleSaveSection = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = sectionDraft.trim();
-    onChangeActiveSection(trimmed);
-    onNotify?.(
-      trimmed ? 'Department Name Updated' : 'Department Name Cleared',
-      trimmed
-        ? `Excel Entry Sheet will use "${trimmed}" under Department Name.`
-        : 'Department Name cleared.',
-      'success'
-    );
   };
 
   const handleUpdateUnifiedPassword = (e: React.FormEvent) => {
     e.preventDefault();
     setMasterPassError(null);
-
     if (currentMasterPass !== unifiedPassword) {
       setMasterPassError('Current Security password is incorrect.');
       return;
@@ -383,7 +483,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setMasterPassError('New password and Confirm password do not match.');
       return;
     }
-
     const updated = newMasterPass.trim();
     onUpdateSecurity({
       ...security,
@@ -404,7 +503,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleUpdatePin = (e: React.FormEvent) => {
     e.preventDefault();
     setPinError(null);
-
     if (currentPin.trim() !== security.editDeletePin) {
       setPinError('Current 4-digit PIN is incorrect.');
       return;
@@ -417,7 +515,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setPinError('New PIN and Confirm PIN do not match.');
       return;
     }
-
     onUpdateSecurity({
       ...security,
       editDeletePin: newPin,
@@ -433,11 +530,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (!security.settingsLockEnabled) {
       onUpdateSecurity({ ...security, settingsLockEnabled: true });
       onLockSettings();
-      onNotify?.(
-        'Settings Tab Lock Enabled',
-        'Password is required to open Settings.',
-        'success'
-      );
+      onNotify?.('Settings Tab Lock Enabled', 'Password is required to open Settings.', 'success');
       return;
     }
     setToggleSecretInput('');
@@ -480,39 +573,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       onUpdateSecurity({ ...security, settingsLockEnabled: false });
       setToggleVerifyMode(null);
-      onNotify?.('Settings Tab Lock Disabled', 'Settings tab opens without a password.', 'success');
-    } else if (toggleVerifyMode === 'pin') {
+      onNotify?.('Settings Tab Lock Disabled', 'Settings opens directly.', 'success');
+      return;
+    }
+    if (toggleVerifyMode === 'pin') {
       if (toggleSecretInput.trim() !== security.editDeletePin) {
         setToggleSecretError('Incorrect 4-digit PIN.');
         return;
       }
       onUpdateSecurity({ ...security, pinEnabled: false });
       setToggleVerifyMode(null);
-      onNotify?.('PIN Security Disabled', 'Edit & Delete will still ask for confirmation.', 'success');
-    } else if (toggleVerifyMode === 'validation') {
+      onNotify?.('PIN Disabled', 'Edit & Delete will prompt without PIN.', 'success');
+      return;
+    }
+    if (toggleVerifyMode === 'validation') {
       if (toggleSecretInput !== unifiedPassword) {
         setToggleSecretError('Incorrect Security password.');
         return;
       }
       onUpdateSecurity({ ...security, validationLockEnabled: false });
       setToggleVerifyMode(null);
-      onNotify?.('Validation Lock Disabled', 'Models & Parts tab is now unlocked.', 'success');
+      onNotify?.('Validation Lock Disabled', 'Models & Parts opens directly.', 'success');
     }
   };
 
-  if (!settingsAccessOpen) {
+  // LOCK GATE FOR ADMIN
+  if (!isSectionUser && !settingsAccessOpen) {
     return (
       <div className="mx-auto max-w-md py-6">
         <section className="rounded-xl border border-slate-200 bg-white p-6">
           <div className="flex items-start gap-3 border-b border-slate-200 pb-4">
             <Lock className="mt-0.5 h-6 w-6 shrink-0 text-[#E9222A]" />
             <div>
-              <h2 className="text-base font-semibold text-slate-900">
-                Settings Tab Locked
-              </h2>
+              <h2 className="text-base font-semibold text-slate-900">Settings Tab Locked</h2>
               <p className="mt-0.5 text-xs text-slate-500">
-                Enter your Settings Password to manage Lines, Section Name, 4-Digit PIN, and
-                Locks.
+                Enter your Security Password to manage Sections, Users, and Settings.
               </p>
             </div>
           </div>
@@ -564,7 +659,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 cursor-pointer"
             >
               <Unlock className="h-4 w-4" />
-              <span>Unlock Settings &amp; Security</span>
+              <span>Unlock Settings</span>
             </button>
           </form>
         </section>
@@ -572,140 +667,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     );
   }
 
-  return (
-    <div className="mx-auto max-w-6xl space-y-6">
-      {/* TOP BAR & LOCK ACTION */}
-      <section className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-5 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="text-base font-semibold text-slate-900">
-            Settings &amp; Security Controls
-          </h2>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Configure Lines (AC / DC / Custom), Department Name, 4-Digit PIN, and Tab Locks.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {security.settingsLockEnabled && isSettingsUnlocked && (
-            <button
-              type="button"
-              onClick={onLockSettings}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap cursor-pointer"
-            >
-              <Lock className="h-3.5 w-3.5 text-slate-700" />
-              <span>Lock Tab</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={handleToggleSettingsLockClick}
-            className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-semibold whitespace-nowrap cursor-pointer ${
-              security.settingsLockEnabled
-                ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            <ShieldCheck className="h-3.5 w-3.5" />
-            <span>{security.settingsLockEnabled ? 'Tab Lock On' : 'Tab Lock Off'}</span>
-          </button>
-        </div>
-      </section>
+  // FLOOR USER CLOUD SETTING VIEW (LOGIN / LOG OUT + VALIDATION MODEL NAMES ONLY)
+  if (isSectionUser) {
+    const displayUsername = formatUsernameDisplay(
+      userWorkspaceLink?.username || cloudUser?.email || cloudUser?.displayName || 'floor-user'
+    );
+    const displayInspector = userWorkspaceLink?.inspectorName?.trim() || displayUsername;
 
-      {/* 4-CELL SETTINGS SUMMARY STRIP */}
-      <section className="grid grid-cols-2 divide-x divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white lg:grid-cols-4 lg:divide-y-0">
-        <div className="p-4 sm:p-5">
-          <div className="text-xs font-medium text-slate-500">Line Field</div>
-          <div
-            className={`mt-1.5 font-mono text-base font-semibold tabular-nums ${
-              security.lineEnabled ? 'text-blue-700' : 'text-slate-500'
-            }`}
-          >
-            {security.lineEnabled
-              ? `Enabled (${lines.filter((l) => l.active).length})`
-              : 'Disabled'}
-          </div>
-          <div className="mt-1 text-xs text-slate-500">
-            {security.lineEnabled ? 'Visible & validated on Entry' : 'Hidden on Defect tab'}
-          </div>
-        </div>
-
-        <div className="p-4 sm:p-5">
-          <div className="text-xs font-medium text-slate-500">Section / Department</div>
-          <div className="mt-1.5 truncate text-base font-semibold text-slate-900">
-            {activeSection.trim() || 'Not Configured'}
-          </div>
-          <div className="mt-1 text-xs text-slate-500">Direct access inside Settings</div>
-        </div>
-
-        <div className="p-4 sm:p-5">
-          <div className="text-xs font-medium text-slate-500">Settings Tab Lock</div>
-          <div
-            className={`mt-1.5 font-mono text-base font-semibold ${
-              security.settingsLockEnabled ? 'text-emerald-700' : 'text-amber-700'
-            }`}
-          >
-            {security.settingsLockEnabled ? 'Protected' : 'Unlocked'}
-          </div>
-          <div className="mt-1 text-xs text-slate-500">Auto-locks when leaving tab</div>
-        </div>
-
-        <div className="p-4 sm:p-5">
-          <div className="text-xs font-medium text-slate-500">Edit &amp; Delete PIN</div>
-          <div
-            className={`mt-1.5 font-mono text-base font-semibold ${
-              security.pinEnabled ? 'text-emerald-700' : 'text-slate-500'
-            }`}
-          >
-            {security.pinEnabled ? '4-Digit Active' : 'Off'}
-          </div>
-          <div className="mt-1 text-xs text-slate-500">Required before Edit / Delete</div>
-        </div>
-      </section>
-
-      {/* CLEANLY ORDERED SETTINGS & SECURITY SUB-TABS */}
-      <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-slate-200 bg-slate-100 p-1.5 sm:grid-cols-3 lg:grid-cols-6">
-        {(
-          [
-            { id: 'cloud', label: 'Cloud Sync', icon: Cloud },
-            { id: 'lines', label: 'Line Settings', icon: SlidersHorizontal },
-            { id: 'department', label: 'Section Name', icon: Tag },
-            { id: 'pin', label: '4-Digit PIN', icon: KeyRound },
-            { id: 'passwords', label: 'Password & Locks', icon: Lock },
-            { id: 'system', label: 'App Info', icon: Info },
-          ] as const
-        ).map((tab) => {
-          const Icon = tab.icon;
-          const isActive = settingsTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setSettingsTab(tab.id)}
-              className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                isActive
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:bg-white/60 hover:text-slate-900'
-              }`}
-            >
-              <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-blue-700' : 'text-slate-500'}`} />
-              <span>{tab.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* TAB 0: OFFICE PC CLOUD SYNC & MULTI-SECTION LOGINS */}
-      {settingsTab === 'cloud' && (
-        <section className="space-y-5 rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
+    return (
+      <div className="mx-auto max-w-5xl space-y-6">
+        <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6 space-y-5">
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4">
             <div className="flex items-start gap-3">
               <Cloud className="mt-0.5 h-5 w-5 shrink-0 text-blue-700" />
               <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Multi-Section Cloud Login &amp; Office Sync
-                </h3>
+                <h2 className="text-base font-semibold text-slate-900">
+                  Cloud Setting — Login &amp; Account
+                </h2>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  Sign in with Section Username &amp; Password (no Google account required on floor
-                  devices). Every entry auto-saves to Main Office PC.
+                  Live sync with Main Office PC. Log out to switch User ID or sign in again.
                 </p>
               </div>
             </div>
@@ -715,49 +695,539 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="button"
                 disabled={cloudConnecting}
                 onClick={() => void onCloudSignOut()}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 whitespace-nowrap cursor-pointer"
               >
-                <LogOut className="h-3.5 w-3.5" />
-                <span>Sign Out</span>
+                <LogOut className="h-4 w-4" />
+                <span>Log Out</span>
               </button>
             )}
           </div>
 
-          {!cloudUser ? (
-            <div className="mx-auto max-w-lg space-y-4">
-              <div className="rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3 text-xs text-blue-900">
-                <div className="font-semibold">Sign In Only</div>
-                <p className="mt-0.5 text-[11px] text-blue-800">
-                  Section User IDs are created by the Main Office Admin. Enter your assigned Section Username &amp; Password below, or sign in with Admin Google Account.
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4">
+              <div className="text-[11px] font-semibold text-emerald-800">Cloud Status</div>
+              <div className="mt-1 flex items-center gap-1.5 text-sm font-bold text-emerald-950">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+                <span>{cloudConnecting ? 'Syncing...' : 'Logged In & Synced'}</span>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+              <div className="text-[11px] font-semibold text-slate-500">Section Name</div>
+              <div className="mt-1 truncate text-sm font-bold text-slate-900">
+                {floorSectionName || 'Assigned Section'}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+              <div className="text-[11px] font-semibold text-slate-500">Inspector Name</div>
+              <div className="mt-1 truncate text-sm font-bold text-slate-900">
+                {displayInspector}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+              <div className="text-[11px] font-semibold text-slate-500">User ID</div>
+              <div className="mt-1 truncate font-mono text-sm font-bold text-blue-800">
+                @{displayUsername}
+              </div>
+            </div>
+          </div>
+
+          {cloudWorkspace && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+              <span className="truncate font-mono">
+                Office Workspace: <strong className="text-slate-900">{cloudWorkspace.workspaceId}</strong>
+              </span>
+              <span className="font-medium text-slate-500">
+                Line Field: {security.lineEnabled ? 'Enabled' : 'Disabled'}
+              </span>
+            </div>
+          )}
+        </section>
+
+        <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6 space-y-4">
+          <div className="flex flex-col gap-3 border-b border-slate-200 pb-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5">
+              <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-blue-700" />
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Validation Model Names ({floorScopedModels.length})
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Models allowed for <strong>{floorSectionName || 'your section'}</strong> (View Only · Managed by Admin).
                 </p>
               </div>
+            </div>
 
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                type="search"
+                value={floorModelSearch}
+                onChange={(e) => setFloorModelSearch(e.target.value)}
+                placeholder="Search model name..."
+                className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {floorScopedModels.length === 0 ? (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-6 text-center text-xs text-slate-500">
+              {floorModelSearch.trim()
+                ? `No validation models match "${floorModelSearch.trim()}".`
+                : 'No validation models assigned to this section yet.'}
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-200 rounded-xl border border-slate-200">
+              {floorScopedModels.map((model) => {
+                const linkedParts = floorScopedParts.filter((p) =>
+                  p.compatibleModelIds.includes(model.id)
+                );
+                const modelSecs = normalizeSectionNames(model.sectionNames);
+                return (
+                  <div
+                    key={model.id}
+                    className="flex flex-col gap-2 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-slate-900">{model.name}</span>
+                        <span
+                          className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                            model.status === 'Active'
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : 'bg-red-50 text-red-700 border border-red-200'
+                          }`}
+                        >
+                          {model.status === 'Active' ? 'Active' : 'Discontinued'}
+                        </span>
+                        <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                          {modelSecs.length > 0 ? modelSecs.join(', ') : 'All Sections'}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-xs text-slate-500">
+                        {linkedParts.length > 0 ? (
+                          <span>
+                            Parts:{' '}
+                            <strong className="font-medium text-slate-700">
+                              {linkedParts.map((p) => p.name).join(', ')}
+                            </strong>
+                          </span>
+                        ) : (
+                          <span>No active parts linked</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+    );
+  }
+
+  // ADMIN CLEAN SECTION-CENTRIC SETTINGS VIEW
+  return (
+    <div className="mx-auto max-w-5xl space-y-5">
+      {/* CLEAN ACTION BAR: CREATE SECTION + SECURITY/CLOUD + LOCK */}
+      <section className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-5 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">Sections &amp; Settings</h2>
+          <p className="mt-0.5 text-xs text-slate-500">
+            Create Section, Edit Section, or select any Section to open its settings window.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setCreateSecName('');
+              setCreateSecInspector('');
+              setCreateSecUsername('');
+              setCreateSecPassword('');
+              setCreateSecLineEnabled(true);
+              setCreateSecError(null);
+              setShowCreateSectionModal(true);
+            }}
+            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+          >
+            <FolderPlus className="h-4 w-4" />
+            <span>Create Section</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSecurityModalTab('cloud');
+              setShowSecurityCloudModal(true);
+            }}
+            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+          >
+            <ShieldCheck className="h-4 w-4 text-blue-700" />
+            <span>Security &amp; Cloud</span>
+          </button>
+
+          {security.settingsLockEnabled && isSettingsUnlocked && (
+            <button
+              type="button"
+              onClick={onLockSettings}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap cursor-pointer"
+              aria-label="Lock Settings Tab"
+            >
+              <Lock className="h-4 w-4 text-slate-600" />
+              <span className="hidden sm:inline">Lock</span>
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* COMPACT SIGN-IN PROMPT IF NOT SIGNED IN TO CLOUD */}
+      {!cloudUser && (
+        <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+          <div className="flex items-center gap-2">
+            <Cloud className="h-4 w-4 shrink-0 text-amber-700" />
+            <span>
+              Sign in as <strong>Super Admin</strong> or <strong>Google</strong> to create and manage
+              cloud Section User IDs.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setSecurityModalTab('cloud');
+              setShowSecurityCloudModal(true);
+            }}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+          >
+            <LogIn className="h-3.5 w-3.5" />
+            <span>Sign In</span>
+          </button>
+        </section>
+      )}
+
+      {/* SELECT SECTION LIST */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col gap-3 border-b border-slate-200 pb-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-2">
+            <Layers className="h-4 w-4 text-blue-700" />
+            <h3 className="text-sm font-semibold text-slate-900">
+              Select Section ({loginSectionNames.length})
+            </h3>
+            {activeSection.trim() && (
+              <span className="rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-semibold text-blue-800">
+                Active: {activeSection.trim()}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1.5">
+              <label
+                htmlFor="active-section-selector"
+                className="text-[11px] font-semibold text-slate-600 whitespace-nowrap"
+              >
+                Active Section:
+              </label>
+              <select
+                id="active-section-selector"
+                value={activeSection}
+                onChange={(e) => {
+                  const chosen = e.target.value;
+                  onChangeActiveSection(chosen);
+                  onNotify?.(
+                    chosen ? 'Active Section Set' : 'All Sections Active',
+                    chosen
+                      ? `Main office entry is now set to "${chosen}".`
+                      : 'Main office entry is now unrestricted across all sections.',
+                    'success'
+                  );
+                }}
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-900 focus:border-blue-600 focus:outline-none cursor-pointer"
+              >
+                <option value="">All Sections</option>
+                {loginSectionNames.map((secName) => (
+                  <option key={secName} value={secName}>
+                    {secName}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {loginSectionNames.length > 3 && (
+              <div className="relative w-full sm:w-56">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="search"
+                  value={sectionSearch}
+                  onChange={(e) => setSectionSearch(e.target.value)}
+                  placeholder="Search section..."
+                  className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+            )}
+          </div>
+        </div>
+
+        {filteredSectionsList.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-8 text-center space-y-3">
+            <p className="text-sm font-medium text-slate-700">
+              {sectionSearch.trim()
+                ? `No sections match "${sectionSearch.trim()}".`
+                : 'No sections created yet.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setCreateSecName('');
+                setCreateSecInspector('');
+                setCreateSecUsername('');
+                setCreateSecPassword('');
+                setCreateSecLineEnabled(true);
+                setCreateSecError(null);
+                setShowCreateSectionModal(true);
+              }}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 cursor-pointer"
+            >
+              <FolderPlus className="h-4 w-4" />
+              <span>Create First Section</span>
+            </button>
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-200 rounded-xl border border-slate-200">
+            {filteredSectionsList.map((secName) => {
+              const secAccounts = sectionAccounts.filter(
+                (a) => a.sectionName.trim().toLowerCase() === secName.toLowerCase()
+              );
+              const secLinesCount = lines.filter((l) =>
+                matchesSectionScope(l.sectionNames, secName)
+              ).length;
+              const secLineOn =
+                secAccounts.length > 0
+                  ? secAccounts[0].lineEnabled ?? security.lineEnabled
+                  : security.lineEnabled;
+              const isMainActive =
+                activeSection.trim().toLowerCase() === secName.toLowerCase();
+
+              return (
+                <div
+                  key={secName}
+                  onClick={() => openSectionWindow(secName)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      openSectionWindow(secName);
+                    }
+                  }}
+                  className="flex flex-col gap-3 px-4 py-3.5 transition-colors hover:bg-blue-50/40 sm:flex-row sm:items-center sm:justify-between cursor-pointer"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-bold text-slate-900">{secName}</span>
+                      {isMainActive && (
+                        <span className="rounded bg-blue-700 px-2 py-0.5 text-[10px] font-semibold text-white">
+                          Active Main Entry
+                        </span>
+                      )}
+                      <span
+                        className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${
+                          secLineOn
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                            : 'border-slate-200 bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        Line: {secLineOn ? 'ON' : 'OFF'}
+                      </span>
+                    </div>
+                    <div className="mt-1 font-mono text-[11px] text-slate-500">
+                      {secAccounts.length} {secAccounts.length === 1 ? 'User ID' : 'User IDs'} ·{' '}
+                      {secLinesCount} {secLinesCount === 1 ? 'Line' : 'Lines'}
+                    </div>
+                  </div>
+
+                  <div
+                    className="flex flex-wrap items-center gap-2 shrink-0"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isMainActive) {
+                          onChangeActiveSection('');
+                          onNotify?.(
+                            'All Sections Active',
+                            'Main office entry is now unrestricted across all sections.',
+                            'success'
+                          );
+                        } else {
+                          onChangeActiveSection(secName);
+                          onNotify?.(
+                            'Active Section Set',
+                            `"${secName}" is now the Active Section.`,
+                            'success'
+                          );
+                        }
+                      }}
+                      className={`inline-flex min-h-[38px] items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                        isMainActive
+                          ? 'border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700'
+                          : 'border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100'
+                      }`}
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>{isMainActive ? 'Active' : 'Set Active'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditSectionWindow(secName)}
+                      className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      <span>Edit</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openDeleteSectionWindow(secName)}
+                      className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Delete</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openSectionWindow(secName)}
+                      className="inline-flex min-h-[38px] items-center gap-1 rounded-lg bg-[#0b1f3b] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 cursor-pointer"
+                    >
+                      <span>Open</span>
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* =================================================================== */}
+      {/* NEW WINDOW 1: CREATE SECTION MODAL                                  */}
+      {/* =================================================================== */}
+      {showCreateSectionModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/55 p-0 sm:items-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="create-section-modal-title"
+        >
+          <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-slate-200 bg-white p-5 sm:rounded-xl sm:p-6">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3.5">
+              <div className="flex items-center gap-2.5">
+                <FolderPlus className="h-5 w-5 text-blue-700 shrink-0" />
+                <div>
+                  <h3
+                    id="create-section-modal-title"
+                    className="text-base font-bold text-slate-900"
+                  >
+                    Create Section
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Add a Section Name with Inspector Name, User ID &amp; Password.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCreateSectionModal(false)}
+                className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {!isOwnerAccount ? (
+              <div className="mt-4 space-y-4">
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950 space-y-1">
+                  <div className="font-semibold">Admin Cloud Sign-In Required</div>
+                  <p>
+                    Sign in with Super Admin (<strong>adminqc</strong>) or Main Office Google
+                    account to create a Section and Floor User ID.
+                  </p>
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateSectionModal(false)}
+                    className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowCreateSectionModal(false);
+                      setSecurityModalTab('cloud');
+                      setShowSecurityCloudModal(true);
+                    }}
+                    className="min-h-[42px] rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 cursor-pointer"
+                  >
+                    Open Sign In
+                  </button>
+                </div>
+              </div>
+            ) : (
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  setAuthError(null);
-                  if (!loginUsername.trim()) {
-                    setAuthError('Enter a Username or Email.');
+                  setCreateSecError(null);
+                  const cleanSec = createSecName.trim();
+                  const cleanInsp = createSecInspector.trim();
+                  const cleanUser = createSecUsername.trim();
+                  if (!cleanSec) {
+                    setCreateSecError('Enter Section Name (e.g. Ornament, Winding).');
                     return;
                   }
-                  if (loginPassword.length < 6) {
-                    setAuthError('Password must be at least 6 characters.');
+                  if (cleanInsp.length < 2) {
+                    setCreateSecError('Enter Inspector Name (at least 2 characters).');
                     return;
                   }
-                  const err = await onUsernameSignIn(loginUsername, loginPassword);
+                  if (cleanUser.length < 2) {
+                    setCreateSecError('Enter User ID (at least 2 characters).');
+                    return;
+                  }
+                  if (createSecPassword.length < 6) {
+                    setCreateSecError('Password must be at least 6 characters.');
+                    return;
+                  }
+                  if (cloudWorkspace && cloudWorkspace.memberUids.length >= 20) {
+                    setCreateSecError('Maximum 20 floor user logins reached in this workspace.');
+                    return;
+                  }
+                  const err = await onCreateSectionAccount(
+                    cleanUser,
+                    createSecPassword,
+                    cleanSec,
+                    cleanInsp,
+                    createSecLineEnabled
+                  );
                   if (err) {
-                    setAuthError(err);
+                    setCreateSecError(err);
                   } else {
-                    setLoginUsername('');
-                    setLoginPassword('');
+                    setShowCreateSectionModal(false);
+                    openSectionWindow(cleanSec);
                   }
                 }}
-                className="space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-5"
+                className="mt-4 space-y-3.5"
               >
-                {authError && (
-                  <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800 space-y-1.5">
-                    <div>{authError}</div>
-                    {authError.toLowerCase().includes('firebase console') && (
+                {createSecError && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800 space-y-1">
+                    <div>{createSecError}</div>
+                    {createSecError.toLowerCase().includes('firebase console') && (
                       <a
                         href={FIREBASE_AUTH_CONSOLE_URL}
                         target="_blank"
@@ -772,387 +1242,950 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
 
                 <div>
-                  <label
-                    htmlFor="settings-auth-username"
-                    className="block text-xs font-semibold text-slate-700"
-                  >
-                    Section or Office Username
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Section Name *
                   </label>
                   <input
-                    id="settings-auth-username"
                     type="text"
-                    autoComplete="username"
-                    value={loginUsername}
+                    autoFocus
+                    value={createSecName}
                     onChange={(e) => {
-                      setAuthError(null);
-                      setLoginUsername(e.target.value);
+                      setCreateSecError(null);
+                      setCreateSecName(e.target.value);
                     }}
-                    placeholder="e.g. winding, assembly, office"
-                    className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    placeholder="e.g. Ornament, Winding, TQC"
+                    className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                   />
                 </div>
 
                 <div>
-                  <div className="flex items-center justify-between">
-                    <label
-                      htmlFor="settings-auth-password"
-                      className="block text-xs font-semibold text-slate-700"
-                    >
-                      Password
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => setShowLoginPass((prev) => !prev)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
-                    >
-                      {showLoginPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                      <span>{showLoginPass ? 'Hide' : 'Show'}</span>
-                    </button>
-                  </div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Inspector Name *
+                  </label>
                   <input
-                    id="settings-auth-password"
-                    type={showLoginPass ? 'text' : 'password'}
-                    autoComplete="current-password"
-                    value={loginPassword}
+                    type="text"
+                    value={createSecInspector}
                     onChange={(e) => {
-                      setAuthError(null);
-                      setLoginPassword(e.target.value);
+                      setCreateSecError(null);
+                      setCreateSecInspector(e.target.value);
                     }}
-                    placeholder="Minimum 6 characters"
-                    className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    placeholder="e.g. Ali Raza"
+                    className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                   />
                 </div>
 
-                <button
-                  type="submit"
-                  disabled={cloudConnecting}
-                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-700 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
-                >
-                  <LogIn className="h-4 w-4" />
-                  <span>{cloudConnecting ? 'Connecting...' : 'Sign In to Cloud Database'}</span>
-                </button>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700">
+                      User ID *
+                    </label>
+                    <input
+                      type="text"
+                      value={createSecUsername}
+                      onChange={(e) => {
+                        setCreateSecError(null);
+                        setCreateSecUsername(e.target.value);
+                      }}
+                      placeholder="e.g. ornament1"
+                      className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Password (6+ chars) *
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setShowCreateSecPass((v) => !v)}
+                        className="text-[11px] font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
+                      >
+                        {showCreateSecPass ? 'Hide' : 'Show'}
+                      </button>
+                    </div>
+                    <input
+                      type={showCreateSecPass ? 'text' : 'password'}
+                      value={createSecPassword}
+                      onChange={(e) => {
+                        setCreateSecError(null);
+                        setCreateSecPassword(e.target.value);
+                      }}
+                      placeholder="Min 6 chars"
+                      className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Line Field Option
+                  </label>
+                  <div className="mt-1 grid min-h-[42px] grid-cols-2 gap-1 rounded-lg border border-slate-300 bg-slate-50 p-1">
+                    <button
+                      type="button"
+                      onClick={() => setCreateSecLineEnabled(true)}
+                      className={`rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                        createSecLineEnabled
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Line Enabled
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreateSecLineEnabled(false)}
+                      className={`rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                        !createSecLineEnabled
+                          ? 'bg-red-700 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Line Disabled
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mt-5 flex justify-end gap-2 border-t border-slate-200 pt-4">
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateSectionModal(false)}
+                    className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={cloudConnecting}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg bg-blue-700 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Plus className="h-4 w-4" />
+                    <span>{cloudConnecting ? 'Creating...' : 'Create Section'}</span>
+                  </button>
+                </div>
               </form>
+            )}
+          </div>
+        </div>
+      )}
 
-              <div className="flex items-center gap-3">
-                <div className="h-px flex-1 bg-slate-200" />
-                <span className="text-[11px] font-medium text-slate-400">OR</span>
-                <div className="h-px flex-1 bg-slate-200" />
+      {/* =================================================================== */}
+      {/* NEW WINDOW 2: EDIT SECTION NAME MODAL                               */}
+      {/* =================================================================== */}
+      {editingSectionTarget && (
+        <div
+          className="fixed inset-0 z-[60] flex items-end justify-center bg-slate-900/55 p-0 sm:items-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-section-modal-title"
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setEditSectionError(null);
+              const cleanNew = editSectionDraft.trim();
+              if (!cleanNew) {
+                setEditSectionError('Enter a Section Name.');
+                return;
+              }
+              if (onRenameSection) {
+                const err = await onRenameSection(editingSectionTarget, cleanNew);
+                if (err) {
+                  setEditSectionError(err);
+                  return;
+                }
+              }
+              if (
+                selectedSectionModal &&
+                selectedSectionModal.toLowerCase() === editingSectionTarget.toLowerCase()
+              ) {
+                setSelectedSectionModal(cleanNew);
+              }
+              setEditingSectionTarget(null);
+            }}
+            className="w-full max-w-md rounded-t-2xl border border-slate-200 bg-white p-5 sm:rounded-xl sm:p-6"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div>
+                <h3
+                  id="edit-section-modal-title"
+                  className="text-base font-bold text-slate-900"
+                >
+                  Edit Section
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Rename <strong>{editingSectionTarget}</strong> across logins, lines, and entries.
+                </p>
               </div>
+              <button
+                type="button"
+                onClick={() => setEditingSectionTarget(null)}
+                className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
 
+            {editSectionError && (
+              <div className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+                {editSectionError}
+              </div>
+            )}
+
+            <div className="mt-4">
+              <label className="block text-xs font-semibold text-slate-700">
+                Section Name *
+              </label>
+              <input
+                type="text"
+                autoFocus
+                value={editSectionDraft}
+                onChange={(e) => {
+                  setEditSectionError(null);
+                  setEditSectionDraft(e.target.value);
+                }}
+                placeholder="Enter Section Name"
+                className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+              />
+            </div>
+
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-4">
               <button
                 type="button"
                 disabled={cloudConnecting}
-                onClick={() => void onCloudSignIn()}
-                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                onClick={() => {
+                  const target = editingSectionTarget;
+                  setEditingSectionTarget(null);
+                  openDeleteSectionWindow(target);
+                }}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
               >
-                <Monitor className="h-4 w-4 text-blue-700" />
-                <span>Continue with Google Account</span>
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Delete Section</span>
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingSectionTarget(null)}
+                  className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={cloudConnecting}
+                  className="min-h-[42px] rounded-lg bg-blue-700 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                >
+                  {cloudConnecting ? 'Saving...' : 'Save Section'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* DELETE SECTION CONFIRMATION MODAL                                   */}
+      {/* =================================================================== */}
+      {deletingSectionTarget && (
+        <div
+          className="fixed inset-0 z-[65] flex items-end justify-center bg-slate-900/55 p-0 sm:items-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-section-modal-title"
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setDeleteSectionError(null);
+              if (security.pinEnabled && deleteSectionPin.trim() !== security.editDeletePin) {
+                setDeleteSectionError('Incorrect 4-digit security PIN.');
+                return;
+              }
+              if (onDeleteSection) {
+                const err = await onDeleteSection(deletingSectionTarget);
+                if (err) {
+                  setDeleteSectionError(err);
+                  return;
+                }
+              }
+              if (
+                selectedSectionModal &&
+                selectedSectionModal.toLowerCase() === deletingSectionTarget.toLowerCase()
+              ) {
+                setSelectedSectionModal(null);
+              }
+              setDeleteSectionPin('');
+              setDeletingSectionTarget(null);
+            }}
+            className="w-full max-w-md rounded-t-2xl border border-slate-200 bg-white p-5 sm:rounded-xl sm:p-6"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div>
+                <h3
+                  id="delete-section-modal-title"
+                  className="text-base font-bold text-slate-900"
+                >
+                  Delete Section?
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Remove <strong>{deletingSectionTarget}</strong> and its Floor User logins &amp;
+                  section lines.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteSectionPin('');
+                  setDeletingSectionTarget(null);
+                }}
+                className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="h-5 w-5" />
               </button>
             </div>
-          ) : (
-            <div className="space-y-5">
-              {/* Signed-in Identity Summary */}
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-emerald-900">
-                      Signed-In Cloud User
+
+            {deleteSectionError && (
+              <div className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+                {deleteSectionError}
+              </div>
+            )}
+
+            <div className="mt-4 rounded-xl border border-red-200 bg-red-50/70 p-3.5 text-xs text-red-900 space-y-1">
+              <div>
+                Floor User IDs in this section:{' '}
+                <strong>
+                  {
+                    sectionAccounts.filter(
+                      (a) =>
+                        a.sectionName.trim().toLowerCase() ===
+                        deletingSectionTarget.trim().toLowerCase()
+                    ).length
+                  }
+                </strong>
+              </div>
+              <div>
+                Existing Defect Note entries will remain safe in Summary &amp; Excel history.
+              </div>
+            </div>
+
+            {security.pinEnabled && (
+              <div className="mt-4">
+                <label
+                  htmlFor="delete-section-pin-input"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Enter 4-Digit Security PIN *
+                </label>
+                <input
+                  id="delete-section-pin-input"
+                  type="password"
+                  autoFocus
+                  inputMode="numeric"
+                  maxLength={4}
+                  pattern="\d{4}"
+                  value={deleteSectionPin}
+                  onChange={(e) => {
+                    setDeleteSectionError(null);
+                    setDeleteSectionPin(e.target.value.replace(/\D/g, '').slice(0, 4));
+                  }}
+                  placeholder="••••"
+                  className="mt-1.5 min-h-[46px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-center font-mono text-lg tracking-[0.5em] text-slate-900 focus:border-red-600 focus:outline-none"
+                />
+              </div>
+            )}
+
+            <div className="mt-5 flex justify-end gap-2 border-t border-slate-200 pt-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteSectionPin('');
+                  setDeletingSectionTarget(null);
+                }}
+                className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={cloudConnecting}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-red-700 px-5 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-50 cursor-pointer"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span>{cloudConnecting ? 'Deleting...' : 'Confirm Delete'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* NEW WINDOW 3: SELECTED SECTION SETTINGS ONLY                        */}
+      {/* =================================================================== */}
+      {selectedSectionModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/55 p-0 sm:items-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="section-settings-modal-title"
+        >
+          <div className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-t-2xl border border-slate-200 bg-white sm:rounded-xl">
+            {/* Modal Top Header */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/80 px-5 py-4 sm:px-6">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3
+                    id="section-settings-modal-title"
+                    className="text-base font-bold text-slate-900"
+                  >
+                    {selectedSectionModal} — Section Settings
+                  </h3>
+                  {activeSection.trim().toLowerCase() ===
+                    selectedSectionModal.trim().toLowerCase() && (
+                    <span className="rounded bg-blue-700 px-2 py-0.5 text-[10px] font-semibold text-white">
+                      Active Main Entry
                     </span>
-                    <span className="rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
-                      {userWorkspaceLink?.role === 'section'
-                        ? `Section: ${userWorkspaceLink.sectionName}`
-                        : cloudWorkspace?.ownerId === cloudUser.uid
-                          ? 'Main Office Admin'
-                          : 'Team Member'}
-                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Manage users, passwords, and lines only for {selectedSectionModal}.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {activeSection.trim().toLowerCase() !==
+                  selectedSectionModal.trim().toLowerCase() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeActiveSection(selectedSectionModal);
+                      onNotify?.(
+                        'Active Section Set',
+                        `Main office entries will default to "${selectedSectionModal}".`,
+                        'success'
+                      );
+                    }}
+                    className="min-h-[36px] rounded-lg border border-blue-200 bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
+                  >
+                    Set Active Entry
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => openEditSectionWindow(selectedSectionModal)}
+                  className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  <span>Edit Section</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openDeleteSectionWindow(selectedSectionModal)}
+                  className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Delete Section</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedSectionModal(null)}
+                  className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 cursor-pointer"
+                  aria-label="Close"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Modal Scrollable Body */}
+            <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-6">
+              {/* 1. LINE SETTING FOR THIS SECTION */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-4">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                      <SlidersHorizontal className="h-4 w-4 text-blue-700" />
+                      <span>Line Settings ({selectedSectionModal})</span>
+                    </div>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      {modalSectionLineEnabled
+                        ? `Line field is enabled for ${selectedSectionModal} entries.`
+                        : `Line field is hidden for ${selectedSectionModal} entries.`}
+                    </p>
                   </div>
-                  <div className="font-mono text-sm font-bold text-slate-900">
-                    {formatUsernameDisplay(
-                      userWorkspaceLink?.username ||
-                        cloudUser.email ||
-                        cloudUser.displayName ||
-                        'qc-user'
-                    )}
-                  </div>
-                  <div className="text-[11px] text-emerald-900/90">
-                    {userWorkspaceLink?.role === 'section'
-                      ? `All entries automatically save under "${userWorkspaceLink.sectionName}" to Main Office PC.`
-                      : 'All sections sync live to this Main Office Database.'}
+
+                  <div className="grid grid-cols-2 gap-1 rounded-lg border border-slate-200 bg-white p-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={
+                        cloudConnecting || (modalSectionAccounts.length > 0 && !isOwnerAccount)
+                      }
+                      onClick={() => {
+                        if (modalSectionAccounts.length > 0) {
+                          if (!modalSectionLineEnabled) {
+                            void onUpdateSectionAccountsLineEnabled(
+                              modalSectionAccounts.map((a) => a.id),
+                              true
+                            );
+                          }
+                        } else if (!security.lineEnabled) {
+                          onUpdateSecurity({ ...security, lineEnabled: true });
+                          onNotify?.('Line Enabled', 'Line field enabled.', 'success');
+                        }
+                      }}
+                      className={`min-h-[36px] rounded-md px-3 py-1 text-xs font-semibold cursor-pointer ${
+                        modalSectionLineEnabled
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Enable
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        cloudConnecting || (modalSectionAccounts.length > 0 && !isOwnerAccount)
+                      }
+                      onClick={() => {
+                        if (modalSectionAccounts.length > 0) {
+                          if (modalSectionLineEnabled) {
+                            void onUpdateSectionAccountsLineEnabled(
+                              modalSectionAccounts.map((a) => a.id),
+                              false
+                            );
+                          }
+                        } else if (security.lineEnabled) {
+                          onUpdateSecurity({ ...security, lineEnabled: false });
+                          onNotify?.('Line Disabled', 'Line field disabled.', 'success');
+                        }
+                      }}
+                      className={`min-h-[36px] rounded-md px-3 py-1 text-xs font-semibold cursor-pointer ${
+                        !modalSectionLineEnabled
+                          ? 'bg-red-700 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Disable
+                    </button>
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-700">
-                      Active Cloud Workspace ID
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setShowAdvancedCloud((prev) => !prev)}
-                      className="text-[11px] font-semibold text-blue-700 hover:underline cursor-pointer"
-                    >
-                      {showAdvancedCloud ? 'Hide Advanced' : 'Advanced Linking'}
-                    </button>
-                  </div>
-                  <div className="break-all font-mono text-xs font-semibold text-slate-900">
-                    {cloudWorkspace?.workspaceId || cloudUser.uid}
-                  </div>
-                  <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const id = cloudWorkspace?.workspaceId || cloudUser.uid;
-                        void navigator.clipboard?.writeText(id);
-                        setCopiedField('ws');
-                        window.setTimeout(() => setCopiedField(null), 1800);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
-                    >
-                      {copiedField === 'ws' ? (
-                        <>
-                          <Check className="h-3 w-3 text-emerald-700" />
-                          <span>Copied Workspace ID</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3 w-3" />
-                          <span>Copy Workspace ID</span>
-                        </>
-                      )}
-                    </button>
+                {/* Add Line to This Section */}
+                <form
+                  onSubmit={(e) =>
+                    handleAddLineForScope(
+                      e,
+                      sectionNewLineName,
+                      [selectedSectionModal],
+                      () => setSectionNewLineName(''),
+                      setSectionLineError
+                    )
+                  }
+                  className="flex flex-col gap-2 sm:flex-row"
+                >
+                  <input
+                    type="text"
+                    value={sectionNewLineName}
+                    onChange={(e) => {
+                      setSectionLineError(null);
+                      setSectionNewLineName(e.target.value);
+                    }}
+                    placeholder={`Add Line for ${selectedSectionModal} (e.g. Line 1)...`}
+                    className="min-h-[40px] flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1 rounded-lg bg-blue-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add Line</span>
+                  </button>
+                </form>
 
-                    {cloudWorkspace &&
-                      cloudWorkspace.ownerId !== cloudUser.uid &&
-                      userWorkspaceLink?.role !== 'section' && (
-                        <button
-                          type="button"
-                          onClick={() => void onUseOwnWorkspace()}
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
-                        >
-                          <span>Switch to My Own Workspace</span>
-                        </button>
-                      )}
+                {sectionLineError && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">
+                    {sectionLineError}
                   </div>
+                )}
+
+                <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
+                  {modalSectionLines.length === 0 ? (
+                    <div className="p-4 text-center text-xs text-slate-500">
+                      No lines assigned to {selectedSectionModal}.
+                    </div>
+                  ) : (
+                    modalSectionLines.map((line) => {
+                      const isEditing = editingLineId === line.id;
+                      const isShared = normalizeSectionNames(line.sectionNames).length === 0;
+                      return (
+                        <div
+                          key={line.id}
+                          className="flex flex-col gap-2 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          {isEditing ? (
+                            <div className="flex flex-1 items-center gap-2">
+                              <input
+                                type="text"
+                                autoFocus
+                                value={editingLineName}
+                                onChange={(e) => setEditingLineName(e.target.value)}
+                                className="min-h-[38px] flex-1 rounded-lg border border-blue-500 px-2.5 py-1 text-xs"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleSaveEditedLineName(line)}
+                                className="min-h-[38px] rounded-lg bg-blue-700 px-3 text-xs font-semibold text-white cursor-pointer"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingLineId(null);
+                                  setEditingLineName('');
+                                }}
+                                className="min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-xs font-semibold text-slate-900">
+                                  {line.name}
+                                </span>
+                                <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                                  {isShared ? 'Shared (All)' : selectedSectionModal}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onSaveLine({
+                                      ...line,
+                                      active: !line.active,
+                                      updatedAt: new Date().toISOString(),
+                                    })
+                                  }
+                                  className={`min-h-[32px] rounded-lg border px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                                    line.active
+                                      ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                                      : 'border-slate-300 bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  {line.active ? 'Active' : 'Inactive'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingLineId(line.id);
+                                    setEditingLineName(line.name);
+                                  }}
+                                  className="min-h-[32px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteLine(line.id)}
+                                  className="min-h-[32px] rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
                 </div>
               </div>
 
-              {/* OWNER-ONLY: MULTI-SECTION USERNAME & PASSWORD MANAGER */}
-              {cloudWorkspace && cloudWorkspace.ownerId === cloudUser.uid && (
-                <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 sm:p-5 space-y-4">
-                  <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200 pb-3">
-                    <div className="flex items-start gap-2.5">
-                      <Users className="mt-0.5 h-5 w-5 text-blue-700 shrink-0" />
-                      <div>
-                        <h4 className="text-sm font-semibold text-slate-900">
-                          Multi-Section Logins (Username &amp; Password)
-                        </h4>
-                        <p className="mt-0.5 text-xs text-slate-500">
-                          Create a Username &amp; Password for each section (Winding, Assembly,
-                          Conveyor, etc.). Operators sign in without any Google account and sync
-                          straight to this Office PC.
-                        </p>
-                      </div>
-                    </div>
-                    <span className="font-mono text-xs font-semibold text-slate-600">
-                      {sectionAccounts.length} accounts · {cloudWorkspace.memberUids.length}/20 slots
+              {/* 2. FLOOR USER LOGINS FOR THIS SECTION */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                    <Users className="h-4 w-4 text-blue-700" />
+                    <span>
+                      {selectedSectionModal} Floor Users ({modalSectionAccounts.length})
                     </span>
                   </div>
+                </div>
 
-                  {sectionCreateError && (
-                    <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800 space-y-1.5">
-                      <div>{sectionCreateError}</div>
-                      {sectionCreateError.toLowerCase().includes('firebase console') && (
-                        <a
-                          href={FIREBASE_AUTH_CONSOLE_URL}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 font-semibold text-red-900 underline"
-                        >
-                          <span>Open Firebase Authentication Providers</span>
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
-                      )}
-                    </div>
-                  )}
-
+                {isOwnerAccount && (
                   <form
                     onSubmit={async (e) => {
                       e.preventDefault();
-                      setSectionCreateError(null);
-                      const cleanSec = newSecName.trim();
-                      const cleanUser = newSecUsername.trim();
-                      if (!cleanSec) {
-                        setSectionCreateError('Enter Section / Department Name (e.g. Winding).');
+                      setAddUserError(null);
+                      const cleanInsp = addUserInspector.trim();
+                      const cleanUser = addUserUsername.trim();
+                      if (cleanInsp.length < 2) {
+                        setAddUserError('Enter Inspector Name (at least 2 chars).');
                         return;
                       }
                       if (cleanUser.length < 2) {
-                        setSectionCreateError('Enter Login Username (at least 2 characters).');
+                        setAddUserError('Enter User ID (at least 2 chars).');
                         return;
                       }
-                      if (newSecPassword.length < 6) {
-                        setSectionCreateError('Password must be at least 6 characters.');
+                      if (addUserPassword.length < 6) {
+                        setAddUserError('Password must be at least 6 characters.');
                         return;
                       }
-                      if (cloudWorkspace.memberUids.length >= 20) {
-                        setSectionCreateError('Maximum 20 section devices reached in this workspace.');
+                      if (cloudWorkspace && cloudWorkspace.memberUids.length >= 20) {
+                        setAddUserError('Maximum 20 floor users reached.');
                         return;
                       }
                       const err = await onCreateSectionAccount(
                         cleanUser,
-                        newSecPassword,
-                        cleanSec,
-                        newSecLineEnabled
+                        addUserPassword,
+                        selectedSectionModal,
+                        cleanInsp,
+                        modalSectionLineEnabled
                       );
                       if (err) {
-                        setSectionCreateError(err);
+                        setAddUserError(err);
                       } else {
-                        setNewSecName('');
-                        setNewSecUsername('');
-                        setNewSecPassword('');
-                        setNewSecLineEnabled(true);
+                        setAddUserInspector('');
+                        setAddUserUsername('');
+                        setAddUserPassword('');
                       }
                     }}
-                    className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5"
+                    className="grid grid-cols-1 gap-2.5 rounded-xl border border-slate-200 bg-white p-3.5 sm:grid-cols-4"
                   >
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-700">
-                        User Section Name
-                      </label>
+                    <input
+                      type="text"
+                      value={addUserInspector}
+                      onChange={(e) => {
+                        setAddUserError(null);
+                        setAddUserInspector(e.target.value);
+                      }}
+                      placeholder="Inspector Name *"
+                      className="min-h-[40px] rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={addUserUsername}
+                      onChange={(e) => {
+                        setAddUserError(null);
+                        setAddUserUsername(e.target.value);
+                      }}
+                      placeholder="User ID *"
+                      className="min-h-[40px] rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <div className="relative">
                       <input
-                        type="text"
-                        list="cloud-section-suggestions"
-                        value={newSecName}
+                        type={showAddUserPass ? 'text' : 'password'}
+                        value={addUserPassword}
                         onChange={(e) => {
-                          setSectionCreateError(null);
-                          setNewSecName(e.target.value);
+                          setAddUserError(null);
+                          setAddUserPassword(e.target.value);
                         }}
-                        placeholder="e.g. Winding, TQC"
-                        className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                        placeholder="Password (6+)*"
+                        className="min-h-[40px] w-full rounded-lg border border-slate-300 pl-3 pr-12 py-1.5 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
                       />
-                      <datalist id="cloud-section-suggestions">
-                        {loginSectionNames.map((secName) => (
-                          <option key={secName} value={secName} />
-                        ))}
-                      </datalist>
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-700">
-                        Login Username
-                      </label>
-                      <input
-                        type="text"
-                        value={newSecUsername}
-                        onChange={(e) => {
-                          setSectionCreateError(null);
-                          setNewSecUsername(e.target.value);
-                        }}
-                        placeholder="e.g. winding"
-                        className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
-                      />
-                    </div>
-
-                    <div>
-                      <div className="flex items-center justify-between">
-                        <label className="block text-[11px] font-semibold text-slate-700">
-                          Password (6+ chars)
-                        </label>
-                        <button
-                          type="button"
-                          onClick={() => setShowNewSecPass((prev) => !prev)}
-                          className="text-[10px] font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
-                        >
-                          {showNewSecPass ? 'Hide' : 'Show'}
-                        </button>
-                      </div>
-                      <input
-                        type={showNewSecPass ? 'text' : 'password'}
-                        value={newSecPassword}
-                        onChange={(e) => {
-                          setSectionCreateError(null);
-                          setNewSecPassword(e.target.value);
-                        }}
-                        placeholder="Min 6 chars"
-                        className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-700">
-                        Line Field Option
-                      </label>
-                      <div className="mt-1 grid min-h-[42px] grid-cols-2 gap-1 rounded-lg border border-slate-300 bg-white p-1">
-                        <button
-                          type="button"
-                          onClick={() => setNewSecLineEnabled(true)}
-                          className={`rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
-                            newSecLineEnabled
-                              ? 'bg-emerald-600 text-white'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          Enabled
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setNewSecLineEnabled(false)}
-                          className={`rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
-                            !newSecLineEnabled
-                              ? 'bg-red-700 text-white'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          Disabled
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="flex items-end sm:col-span-2 lg:col-span-1">
                       <button
-                        type="submit"
-                        disabled={cloudConnecting}
-                        className="inline-flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                        type="button"
+                        onClick={() => setShowAddUserPass((v) => !v)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-semibold text-slate-500 cursor-pointer"
                       >
-                        <UserPlus className="h-4 w-4 shrink-0" />
-                        <span>Create Login</span>
+                        {showAddUserPass ? 'Hide' : 'Show'}
                       </button>
                     </div>
+                    <button
+                      type="submit"
+                      disabled={cloudConnecting}
+                      className="inline-flex min-h-[40px] items-center justify-center gap-1 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      <span>Add User ID</span>
+                    </button>
                   </form>
+                )}
 
-                  <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
-                    {sectionAccounts.length === 0 ? (
-                      <div className="p-4 text-center text-xs text-slate-500">
-                        No section logins created yet. Add your first Section Username &amp; Password
-                        above.
-                      </div>
-                    ) : (
-                      sectionAccounts.map((acc) => {
-                        const accLineOn = acc.lineEnabled ?? security.lineEnabled;
-                        const matchingModelsCount = models.filter((m) =>
-                          matchesSectionScope(m.sectionNames, acc.sectionName)
-                        ).length;
-                        const matchingPartsCount = parts.filter((p) =>
-                          matchesSectionScope(p.sectionNames, acc.sectionName)
-                        ).length;
-                        const matchingLinesCount = lines.filter((l) =>
-                          matchesSectionScope(l.sectionNames, acc.sectionName)
-                        ).length;
-                        const matchingRespCount = sections.filter((s) =>
-                          matchesSectionScope(s.sectionNames, acc.sectionName)
-                        ).length;
+                {addUserError && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">
+                    {addUserError}
+                  </div>
+                )}
 
-                        return (
-                          <div
-                            key={acc.id}
-                            className="flex flex-col gap-3 px-4 py-3.5 lg:flex-row lg:items-center lg:justify-between"
-                          >
-                            <div className="min-w-0">
+                <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
+                  {modalSectionAccounts.length === 0 ? (
+                    <div className="p-4 text-center text-xs text-slate-500">
+                      No User IDs created yet for {selectedSectionModal}.
+                    </div>
+                  ) : (
+                    modalSectionAccounts.map((acc) => {
+                      const isEditingAcc = editingAccountId === acc.id;
+                      const isChangingPass = passwordAccountId === acc.id;
+                      return (
+                        <div
+                          key={acc.id}
+                          className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          {isEditingAcc ? (
+                            <div className="flex flex-1 flex-wrap items-center gap-2">
+                              <input
+                                type="text"
+                                autoFocus
+                                value={editingAccountInspector}
+                                onChange={(e) => setEditingAccountInspector(e.target.value)}
+                                placeholder="Inspector Name"
+                                className="min-h-[36px] flex-1 rounded-lg border border-blue-500 px-2.5 py-1 text-xs"
+                              />
+                              <button
+                                type="button"
+                                disabled={cloudConnecting}
+                                onClick={async () => {
+                                  const cleanInsp = editingAccountInspector.trim();
+                                  if (cleanInsp.length < 2) return;
+                                  if (onUpdateSectionAccount) {
+                                    await onUpdateSectionAccount(acc.id, {
+                                      inspectorName: cleanInsp,
+                                    });
+                                  }
+                                  setEditingAccountId(null);
+                                }}
+                                className="min-h-[36px] rounded-lg bg-blue-700 px-3 text-xs font-semibold text-white cursor-pointer"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingAccountId(null)}
+                                className="min-h-[36px] rounded-lg border border-slate-300 px-2.5 text-xs cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : isChangingPass ? (
+                            <form
+                              onSubmit={async (e) => {
+                                e.preventDefault();
+                                setFloorPassError(null);
+                                if (!floorCurrentPass.trim()) {
+                                  setFloorPassError('Enter current password for this User ID.');
+                                  return;
+                                }
+                                if (floorNewPass.length < 6) {
+                                  setFloorPassError('New password must be at least 6 characters.');
+                                  return;
+                                }
+                                if (floorNewPass !== floorConfirmPass) {
+                                  setFloorPassError('New password and Confirm password do not match.');
+                                  return;
+                                }
+                                if (onChangeSectionAccountPassword) {
+                                  const err = await onChangeSectionAccountPassword(
+                                    acc.id,
+                                    floorCurrentPass,
+                                    floorNewPass
+                                  );
+                                  if (err) {
+                                    setFloorPassError(err);
+                                    return;
+                                  }
+                                }
+                                setPasswordAccountId(null);
+                                setFloorCurrentPass('');
+                                setFloorNewPass('');
+                                setFloorConfirmPass('');
+                              }}
+                              className="w-full space-y-2.5 rounded-lg border border-blue-200 bg-blue-50/40 p-3"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-slate-900">
+                                  Change Password —{' '}
+                                  <span className="font-mono text-blue-800">@{acc.username}</span>{' '}
+                                  ({acc.inspectorName || acc.username})
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setShowFloorPassFields((v) => !v)}
+                                  className="text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                                >
+                                  {showFloorPassFields ? 'Hide' : 'Show'}
+                                </button>
+                              </div>
+
+                              {floorPassError && (
+                                <div className="rounded border border-red-200 bg-red-50 p-2 text-xs text-red-800">
+                                  {floorPassError}
+                                </div>
+                              )}
+
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                                <input
+                                  type={showFloorPassFields ? 'text' : 'password'}
+                                  value={floorCurrentPass}
+                                  onChange={(e) => {
+                                    setFloorPassError(null);
+                                    setFloorCurrentPass(e.target.value);
+                                  }}
+                                  placeholder="Current password"
+                                  className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-xs"
+                                />
+                                <input
+                                  type={showFloorPassFields ? 'text' : 'password'}
+                                  value={floorNewPass}
+                                  onChange={(e) => {
+                                    setFloorPassError(null);
+                                    setFloorNewPass(e.target.value);
+                                  }}
+                                  placeholder="New password (6+)"
+                                  className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-xs"
+                                />
+                                <input
+                                  type={showFloorPassFields ? 'text' : 'password'}
+                                  value={floorConfirmPass}
+                                  onChange={(e) => {
+                                    setFloorPassError(null);
+                                    setFloorConfirmPass(e.target.value);
+                                  }}
+                                  placeholder="Confirm new password"
+                                  className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-xs"
+                                />
+                              </div>
+
+                              <div className="flex justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPasswordAccountId(null);
+                                    setFloorPassError(null);
+                                  }}
+                                  className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="submit"
+                                  disabled={cloudConnecting}
+                                  className="min-h-[34px] rounded-lg bg-blue-700 px-3.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {cloudConnecting ? 'Saving...' : 'Save Password'}
+                                </button>
+                              </div>
+                            </form>
+                          ) : (
+                            <>
                               <div className="flex flex-wrap items-center gap-2">
-                                <span className="text-sm font-semibold text-slate-900">
-                                  {acc.sectionName}
+                                <span className="rounded border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-900">
+                                  {acc.inspectorName || acc.username}
                                 </span>
                                 <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-800">
-                                  @{acc.username}
+                                  ID: @{acc.username}
+                                </span>
+                                <span className="rounded border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-xs font-semibold text-amber-900">
+                                  Pass: {acc.accessPassword || 'Not stored'}
                                 </span>
                                 <span
                                   className={`text-[11px] font-semibold ${
@@ -1161,1119 +2194,856 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 >
                                   {acc.active ? 'Active' : 'Disabled'}
                                 </span>
-                                <span
-                                  className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${
-                                    accLineOn
-                                      ? 'border-blue-200 bg-blue-50 text-blue-800'
-                                      : 'border-slate-200 bg-slate-100 text-slate-600'
-                                  }`}
-                                >
-                                  Line: {accLineOn ? 'On' : 'Off'}
-                                </span>
                               </div>
-                              <div className="mt-1 font-mono text-[11px] text-slate-500">
-                                Models: {matchingModelsCount} · Parts: {matchingPartsCount} · Lines:{' '}
-                                {matchingLinesCount} · Responsible: {matchingRespCount}
-                              </div>
-                            </div>
 
-                            <div className="flex flex-wrap items-center gap-2 shrink-0">
-                              <button
-                                type="button"
-                                disabled={cloudConnecting}
-                                onClick={() =>
-                                  void onUpdateSectionAccountsLineEnabled([acc.id], !accLineOn)
-                                }
-                                className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                                  accLineOn
-                                    ? 'border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100'
-                                    : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
-                                }`}
-                              >
-                                {accLineOn ? 'Disable Line' : 'Enable Line'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  handleSelectLineSectionScope(acc.sectionName);
-                                  setSettingsTab('lines');
-                                }}
-                                className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-                              >
-                                Configure Lines
-                              </button>
-                              <button
-                                type="button"
-                                disabled={cloudConnecting}
-                                onClick={() => void onToggleSectionAccount(acc.id, !acc.active)}
-                                className={`min-h-[34px] rounded-lg border px-3 py-1 text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                                  acc.active
-                                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                                    : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
-                                }`}
-                              >
-                                {acc.active ? 'Disable' : 'Enable'}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={cloudConnecting}
-                                onClick={() => void onDeleteSectionAccount(acc.id)}
-                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 whitespace-nowrap cursor-pointer"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                                <span>Remove</span>
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* ADVANCED WORKSPACE ID / UID LINKING (FOR GOOGLE OR MANUAL DEVICES) */}
-              {showAdvancedCloud && (
-                <div className="space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="truncate font-mono text-slate-600">
-                      Device UID: {cloudUser.uid}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(cloudUser.uid);
-                        setCopiedField('uid');
-                        window.setTimeout(() => setCopiedField(null), 1800);
-                      }}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
-                    >
-                      {copiedField === 'uid' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                      <span>{copiedField === 'uid' ? 'Copied' : 'Copy UID'}</span>
-                    </button>
-                  </div>
-
-                  {cloudActionError && (
-                    <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-medium text-red-800">
-                      {cloudActionError}
-                    </div>
-                  )}
-
-                  {userWorkspaceLink?.role !== 'section' && (
-                    <form
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        setCloudActionError(null);
-                        const cleaned = targetWorkspaceInput.trim();
-                        if (!cleaned) {
-                          setCloudActionError('Paste the Main Office PC Workspace ID first.');
-                          return;
-                        }
-                        const ok = await onConnectWorkspace(cleaned);
-                        if (ok) {
-                          setTargetWorkspaceInput('');
-                        } else {
-                          setCloudActionError(
-                            'Access denied or Workspace ID not found. Make sure your Device UID is authorized first.'
-                          );
-                        }
-                      }}
-                      className="space-y-2"
-                    >
-                      <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
-                        <Link2 className="h-4 w-4 text-blue-700 shrink-0" />
-                        <span>Connect via Office PC Workspace ID</span>
-                      </div>
-                      <div className="flex flex-col gap-2 sm:flex-row">
-                        <input
-                          type="text"
-                          value={targetWorkspaceInput}
-                          onChange={(e) => {
-                            setCloudActionError(null);
-                            setTargetWorkspaceInput(e.target.value);
-                          }}
-                          placeholder="Paste Office PC Workspace ID..."
-                          className="min-h-[42px] flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
-                        />
-                        <button
-                          type="submit"
-                          disabled={cloudConnecting}
-                          className="min-h-[42px] shrink-0 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                        >
-                          Connect
-                        </button>
-                      </div>
-                    </form>
-                  )}
-
-                  {cloudWorkspace && cloudWorkspace.ownerId === cloudUser.uid && (
-                    <div className="space-y-2 border-t border-slate-200 pt-3">
-                      <div className="text-xs font-semibold text-slate-800">
-                        Authorized Device UIDs ({cloudWorkspace.memberUids.length}/20)
-                      </div>
-                      <form
-                        onSubmit={async (e) => {
-                          e.preventDefault();
-                          setCloudActionError(null);
-                          const uid = newMemberUidInput.trim();
-                          if (!uid) {
-                            setCloudActionError('Enter a Device User UID to authorize.');
-                            return;
-                          }
-                          if (cloudWorkspace.memberUids.includes(uid)) {
-                            setCloudActionError('This Device UID is already authorized.');
-                            return;
-                          }
-                          if (cloudWorkspace.memberUids.length >= 20) {
-                            setCloudActionError('Maximum 20 devices per workspace.');
-                            return;
-                          }
-                          const ok = await onUpdateWorkspaceMembers([
-                            ...cloudWorkspace.memberUids,
-                            uid,
-                          ]);
-                          if (ok) {
-                            setNewMemberUidInput('');
-                          }
-                        }}
-                        className="flex flex-col gap-2 sm:flex-row"
-                      >
-                        <input
-                          type="text"
-                          value={newMemberUidInput}
-                          onChange={(e) => {
-                            setCloudActionError(null);
-                            setNewMemberUidInput(e.target.value);
-                          }}
-                          placeholder="Paste floor device UID..."
-                          className="min-h-[40px] flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
-                        />
-                        <button
-                          type="submit"
-                          className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap cursor-pointer"
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                          <span>Add UID</span>
-                        </button>
-                      </form>
-                    </div>
+                              {isOwnerAccount && (
+                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPasswordAccountId(null);
+                                      setEditingAccountId(acc.id);
+                                      setEditingAccountInspector(
+                                        acc.inspectorName || acc.username
+                                      );
+                                    }}
+                                    className="min-h-[32px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                                  >
+                                    Edit Inspector
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingAccountId(null);
+                                      setPasswordAccountId(acc.id);
+                                      setFloorCurrentPass(acc.accessPassword || '');
+                                      setFloorNewPass('');
+                                      setFloorConfirmPass('');
+                                      setFloorPassError(null);
+                                    }}
+                                    className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
+                                  >
+                                    <KeyRound className="h-3 w-3" />
+                                    <span>Password</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={cloudConnecting}
+                                    onClick={() =>
+                                      void onToggleSectionAccount(acc.id, !acc.active)
+                                    }
+                                    className={`min-h-[32px] rounded-lg border px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                                      acc.active
+                                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                                        : 'border-slate-300 bg-slate-100 text-slate-700'
+                                    }`}
+                                  >
+                                    {acc.active ? 'Disable' : 'Enable'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={cloudConnecting}
+                                    onClick={() => void onDeleteSectionAccount(acc.id)}
+                                    className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    <span>Remove</span>
+                                  </button>
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })
                   )}
                 </div>
-              )}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* TAB 1: LINE SETTINGS (PER-SECTION ENABLE/DISABLE + SECTION-SCOPED LINES) */}
-      {settingsTab === 'lines' && (
-        <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
-          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4">
-            <div className="flex items-start gap-3">
-              <SlidersHorizontal className="mt-0.5 h-5 w-5 shrink-0 text-blue-700" />
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Line Validation List &amp; Per-Section Line Toggle
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Enable or Disable the Line field per Login Section, or assign Lines separately per
-                  section.
-                </p>
               </div>
             </div>
-            <span className="font-mono text-xs font-semibold tabular-nums text-slate-600">
-              {filteredLines.filter((l) => l.active).length} active · {filteredLines.length} shown
-            </span>
+
+            <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-5 py-3 sm:px-6 text-xs text-slate-500">
+              <span>
+                Models:{' '}
+                <strong className="font-mono text-slate-800">
+                  {models.filter((m) => matchesSectionScope(m.sectionNames, selectedSectionModal)).length}
+                </strong>{' '}
+                · Parts:{' '}
+                <strong className="font-mono text-slate-800">
+                  {parts.filter((p) => matchesSectionScope(p.sectionNames, selectedSectionModal)).length}
+                </strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedSectionModal(null)}
+                className="min-h-[38px] rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
           </div>
+        </div>
+      )}
 
-          {/* LOGIN SECTION SELECTOR BAR */}
-          {!isSectionUser && (
-            <div className="mt-4 flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
-              <span className="mr-1 text-xs font-semibold text-slate-500">User Section:</span>
+      {/* =================================================================== */}
+      {/* NEW WINDOW 4: SECURITY, CLOUD, SHARED LINES & APP INFO MODAL        */}
+      {/* =================================================================== */}
+      {showSecurityCloudModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/55 p-0 sm:items-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="security-cloud-modal-title"
+        >
+          <div className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-t-2xl border border-slate-200 bg-white sm:rounded-xl">
+            <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 sm:px-6">
+              <div>
+                <h3
+                  id="security-cloud-modal-title"
+                  className="text-base font-bold text-slate-900"
+                >
+                  Security &amp; Cloud Controls
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Cloud Sign In/Out, Shared Lines, 4-Digit PIN, and Tab Locks.
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={() => handleSelectLineSectionScope('ALL')}
-                className={`inline-flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
-                  effectiveLineSettingsSection === 'ALL'
-                    ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-                }`}
+                onClick={() => setShowSecurityCloudModal(false)}
+                className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                aria-label="Close"
               >
-                <span>Main Control / All ({lines.length})</span>
+                <X className="h-5 w-5" />
               </button>
+            </div>
 
-              <button
-                type="button"
-                onClick={() => handleSelectLineSectionScope('__SHARED__')}
-                className={`inline-flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
-                  effectiveLineSettingsSection === '__SHARED__'
-                    ? 'border-slate-800 bg-slate-800 text-white'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-                }`}
-              >
-                <span>Shared ({sharedLinesCount})</span>
-              </button>
-
-              {loginSectionNames.map((secName) => {
-                const count = lines.filter((l) =>
-                  matchesSectionScope(l.sectionNames, secName)
-                ).length;
-                const matchingAcc = sectionAccounts.find(
-                  (a) => a.sectionName.trim().toLowerCase() === secName.toLowerCase()
-                );
-                const accLineOn = matchingAcc
-                  ? matchingAcc.lineEnabled ?? security.lineEnabled
-                  : null;
-                const isSelected =
-                  effectiveLineSettingsSection.toLowerCase() === secName.toLowerCase();
+            <div className="flex flex-wrap gap-1 border-b border-slate-200 bg-slate-50 px-5 py-2 sm:px-6">
+              {(
+                [
+                  { id: 'cloud', label: 'Cloud Account', icon: Cloud },
+                  { id: 'sharedLines', label: 'Shared Lines', icon: SlidersHorizontal },
+                  { id: 'pin', label: '4-Digit PIN', icon: KeyRound },
+                  { id: 'passwords', label: 'Passwords & Locks', icon: Lock },
+                  { id: 'system', label: 'App Info', icon: Info },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = securityModalTab === tab.id;
                 return (
                   <button
-                    key={secName}
+                    key={tab.id}
                     type="button"
-                    onClick={() => handleSelectLineSectionScope(secName)}
-                    className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
-                      isSelected
-                        ? 'border-blue-700 bg-blue-700 text-white'
-                        : 'border-slate-200 bg-white text-slate-800 hover:border-blue-300 hover:bg-blue-50/40'
+                    onClick={() => setSecurityModalTab(tab.id)}
+                    className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                      active
+                        ? 'bg-white text-slate-900 shadow-2xs border border-slate-200'
+                        : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    <span>{secName}</span>
-                    <span className="font-mono opacity-80">({count})</span>
-                    {accLineOn !== null && (
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-mono ${
-                          isSelected
-                            ? 'bg-white/20 text-white'
-                            : accLineOn
-                              ? 'bg-emerald-50 text-emerald-700'
-                              : 'bg-red-50 text-red-700'
-                        }`}
-                      >
-                        {accLineOn ? 'ON' : 'OFF'}
-                      </span>
-                    )}
+                    <Icon className="h-3.5 w-3.5 text-blue-700" />
+                    <span>{tab.label}</span>
                   </button>
                 );
               })}
             </div>
-          )}
 
-          {/* ENABLE / DISABLE LINE ON DEFECT TAB (PER-SECTION OR GLOBAL) */}
-          <div className="mt-4 flex flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <div className="text-sm font-semibold text-slate-900">
-                {selectedScopeAccounts.length > 0
-                  ? `Line Option for "${effectiveLineSettingsSection}" (${selectedScopeAccounts
-                      .map((a) => `@${a.username}`)
-                      .join(', ')})`
-                  : 'Line Option on Defect Tab (Workspace Default)'}
-              </div>
-              <div className="mt-0.5 text-xs text-slate-600">
-                {selectedScopeAccounts.length > 0
-                  ? isSelectedScopeLineEnabled
-                    ? `Enabled for ${effectiveLineSettingsSection}: Line field is visible and validated on their mobile/PC.`
-                    : `Disabled for ${effectiveLineSettingsSection}: Line field is hidden and bypassed for this login section.`
-                  : security.lineEnabled
-                    ? 'Enabled: Line field is shown on Defect tab and validated before saving.'
-                    : 'Disabled: Line field is hidden on Defect tab and validation passes without Line.'}
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-1 rounded-lg border border-slate-200 bg-white p-1 shrink-0">
-              <button
-                type="button"
-                disabled={cloudConnecting || (selectedScopeAccounts.length > 0 && !isOwnerAccount)}
-                onClick={() => {
-                  if (selectedScopeAccounts.length > 0) {
-                    if (!isSelectedScopeLineEnabled) {
-                      void onUpdateSectionAccountsLineEnabled(
-                        selectedScopeAccounts.map((a) => a.id),
-                        true
-                      );
-                    }
-                  } else if (!security.lineEnabled) {
-                    onUpdateSecurity({ ...security, lineEnabled: true });
-                    onNotify?.(
-                      'Line Enabled',
-                      'Line field is now visible and validated on the Defect tab.',
-                      'success'
-                    );
-                  }
-                }}
-                className={`min-h-[38px] rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer ${
-                  (selectedScopeAccounts.length > 0
-                    ? isSelectedScopeLineEnabled
-                    : security.lineEnabled)
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Enable
-              </button>
-              <button
-                type="button"
-                disabled={cloudConnecting || (selectedScopeAccounts.length > 0 && !isOwnerAccount)}
-                onClick={() => {
-                  if (selectedScopeAccounts.length > 0) {
-                    if (isSelectedScopeLineEnabled) {
-                      void onUpdateSectionAccountsLineEnabled(
-                        selectedScopeAccounts.map((a) => a.id),
-                        false
-                      );
-                    }
-                  } else if (security.lineEnabled) {
-                    onUpdateSecurity({ ...security, lineEnabled: false });
-                    onNotify?.(
-                      'Line Disabled',
-                      'Line field hidden on Defect tab and validation rule bypassed.',
-                      'success'
-                    );
-                  }
-                }}
-                className={`min-h-[38px] rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer ${
-                  !(selectedScopeAccounts.length > 0
-                    ? isSelectedScopeLineEnabled
-                    : security.lineEnabled)
-                    ? 'bg-red-700 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Disable
-              </button>
-            </div>
-          </div>
-
-          {/* ADD LINE FORM WITH SECTION ASSIGNMENT */}
-          <form
-            onSubmit={handleAddLine}
-            className="mt-5 space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-4"
-          >
-            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-              <input
-                type="text"
-                value={newLineName}
-                onChange={(e) => {
-                  setLineFormError(null);
-                  setNewLineName(e.target.value);
-                }}
-                placeholder="Enter Line name (e.g. AC Line, DC Line, Winding Line 1...)"
-                className="min-h-[44px] flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
-              />
-              <button
-                type="submit"
-                className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
-              >
-                <Plus className="h-4 w-4" />
-                <span>Add Line</span>
-              </button>
-            </div>
-
-            <div className="space-y-2 border-t border-slate-200 pt-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold text-slate-700">
-                  Assign Line to Login Section(s):
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setNewLineSectionNames([])}
-                    className={`min-h-[30px] rounded-md border px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
-                      normalizeSectionNames(newLineSectionNames).length === 0
-                        ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
-                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    All Sections (Shared)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (normalizeSectionNames(newLineSectionNames).length === 0) {
-                        const fallback =
-                          effectiveLineSettingsSection !== 'ALL' &&
-                          effectiveLineSettingsSection !== '__SHARED__'
-                            ? effectiveLineSettingsSection
-                            : loginSectionNames[0] || activeSection.trim() || 'TQC';
-                        setNewLineSectionNames([fallback]);
-                      }
-                    }}
-                    className={`min-h-[30px] rounded-md border px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
-                      normalizeSectionNames(newLineSectionNames).length > 0
-                        ? 'border-blue-700 bg-blue-700 text-white'
-                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    Specific Section(s)
-                  </button>
-                </div>
-              </div>
-
-              {(() => {
-                const selectedSet = new Set(
-                  normalizeSectionNames(newLineSectionNames).map((s) => s.toLowerCase())
-                );
-                const chipList = Array.from(
-                  new Set([...loginSectionNames, ...normalizeSectionNames(newLineSectionNames)])
-                );
-                return (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {chipList.map((sec) => {
-                      const active = selectedSet.has(sec.toLowerCase());
-                      return (
+            <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
+              {/* SUBTAB: CLOUD ACCOUNT */}
+              {securityModalTab === 'cloud' && (
+                <>
+                  {!cloudUser ? (
+                    <div className="mx-auto max-w-md space-y-4">
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          setAuthError(null);
+                          if (!loginUsername.trim()) {
+                            setAuthError('Enter Username or Email.');
+                            return;
+                          }
+                          if (loginPassword.length < 6) {
+                            setAuthError('Password must be at least 6 characters.');
+                            return;
+                          }
+                          const err = await onUsernameSignIn(loginUsername, loginPassword);
+                          if (err) {
+                            setAuthError(err);
+                          } else {
+                            setLoginUsername('');
+                            setLoginPassword('');
+                          }
+                        }}
+                        className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4"
+                      >
+                        {authError && (
+                          <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800 space-y-1">
+                            <div>{authError}</div>
+                            {authError.toLowerCase().includes('firebase console') && (
+                              <a
+                                href={FIREBASE_AUTH_CONSOLE_URL}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 font-semibold underline"
+                              >
+                                <span>Open Firebase Auth</span>
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                            )}
+                          </div>
+                        )}
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700">
+                            Super Admin Username / User ID
+                          </label>
+                          <input
+                            type="text"
+                            value={loginUsername}
+                            onChange={(e) => {
+                              setAuthError(null);
+                              setLoginUsername(e.target.value);
+                            }}
+                            placeholder="e.g. adminqc"
+                            className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex items-center justify-between">
+                            <label className="block text-xs font-semibold text-slate-700">
+                              Password
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => setShowLoginPass((v) => !v)}
+                              className="text-[11px] font-medium text-slate-500 cursor-pointer"
+                            >
+                              {showLoginPass ? 'Hide' : 'Show'}
+                            </button>
+                          </div>
+                          <input
+                            type={showLoginPass ? 'text' : 'password'}
+                            value={loginPassword}
+                            onChange={(e) => {
+                              setAuthError(null);
+                              setLoginPassword(e.target.value);
+                            }}
+                            placeholder="Enter password"
+                            className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
+                          />
+                        </div>
                         <button
-                          key={sec}
-                          type="button"
-                          onClick={() => {
-                            const cur = normalizeSectionNames(newLineSectionNames);
-                            const next = active
-                              ? cur.filter((x) => x.toLowerCase() !== sec.toLowerCase())
-                              : [...cur, sec];
-                            setNewLineSectionNames(next);
-                          }}
-                          className={`min-h-[30px] rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
-                            active
-                              ? 'border-blue-700 bg-blue-50 text-blue-900'
-                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
-                          }`}
+                          type="submit"
+                          disabled={cloudConnecting}
+                          className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 cursor-pointer"
                         >
-                          {active ? '✓ ' : ''}
-                          {sec}
+                          <LogIn className="h-4 w-4" />
+                          <span>{cloudConnecting ? 'Connecting...' : 'Sign In'}</span>
                         </button>
-                      );
-                    })}
+                      </form>
 
-                    <div className="flex items-center gap-1">
-                      <input
-                        type="text"
-                        value={customLineSectionInput}
-                        onChange={(e) => setCustomLineSectionInput(e.target.value)}
-                        placeholder="Other section..."
-                        className="min-h-[30px] w-32 rounded-lg border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
-                      />
                       <button
                         type="button"
-                        onClick={() => {
-                          const clean = customLineSectionInput.trim();
-                          if (!clean) return;
-                          setNewLineSectionNames(
-                            normalizeSectionNames([...newLineSectionNames, clean])
-                          );
-                          setCustomLineSectionInput('');
-                        }}
-                        className="min-h-[30px] rounded-lg border border-slate-300 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
+                        disabled={cloudConnecting}
+                        onClick={() => void onCloudSignIn()}
+                        className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
                       >
-                        Add
+                        <Monitor className="h-4 w-4 text-blue-700" />
+                        <span>Continue with Google Account</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4">
+                        <div>
+                          <div className="text-xs font-semibold text-emerald-900">
+                            {isOwnerAccount ? 'Main Office Admin' : 'Team Member'}
+                          </div>
+                          <div className="mt-0.5 font-mono text-sm font-bold text-slate-900">
+                            {formatUsernameDisplay(
+                              userWorkspaceLink?.username ||
+                                cloudUser.email ||
+                                cloudUser.displayName ||
+                                'admin'
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setSecurityModalTab('passwords')}
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-50 cursor-pointer"
+                          >
+                            <KeyRound className="h-3.5 w-3.5" />
+                            <span>Change Super Admin Password</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={cloudConnecting}
+                            onClick={() => void onCloudSignOut()}
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 cursor-pointer"
+                          >
+                            <LogOut className="h-3.5 w-3.5" />
+                            <span>Sign Out</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold text-slate-700">Workspace ID</span>
+                          <button
+                            type="button"
+                            onClick={() => setShowAdvancedCloud((v) => !v)}
+                            className="font-semibold text-blue-700 hover:underline cursor-pointer"
+                          >
+                            {showAdvancedCloud ? 'Hide Linking' : 'Advanced Linking'}
+                          </button>
+                        </div>
+                        <div className="break-all font-mono text-slate-900">
+                          {cloudWorkspace?.workspaceId || cloudUser.uid}
+                        </div>
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const id = cloudWorkspace?.workspaceId || cloudUser.uid;
+                              void navigator.clipboard?.writeText(id);
+                              setCopiedField('ws');
+                              window.setTimeout(() => setCopiedField(null), 1600);
+                            }}
+                            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 cursor-pointer"
+                          >
+                            {copiedField === 'ws' ? (
+                              <Check className="h-3 w-3 text-emerald-700" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            <span>{copiedField === 'ws' ? 'Copied' : 'Copy Workspace ID'}</span>
+                          </button>
+                          {cloudWorkspace && cloudWorkspace.ownerId !== cloudUser.uid && (
+                            <button
+                              type="button"
+                              onClick={() => void onUseOwnWorkspace()}
+                              className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                            >
+                              Switch to Own Workspace
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {showAdvancedCloud && (
+                        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-mono text-slate-600">
+                              Device UID: {cloudUser.uid}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(cloudUser.uid);
+                                setCopiedField('uid');
+                                window.setTimeout(() => setCopiedField(null), 1600);
+                              }}
+                              className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold cursor-pointer"
+                            >
+                              {copiedField === 'uid' ? 'Copied' : 'Copy UID'}
+                            </button>
+                          </div>
+
+                          {cloudActionError && (
+                            <div className="rounded bg-red-50 p-2 text-red-800">
+                              {cloudActionError}
+                            </div>
+                          )}
+
+                          <form
+                            onSubmit={async (e) => {
+                              e.preventDefault();
+                              setCloudActionError(null);
+                              const cleaned = targetWorkspaceInput.trim();
+                              if (!cleaned) return;
+                              const ok = await onConnectWorkspace(cleaned);
+                              if (ok) setTargetWorkspaceInput('');
+                              else setCloudActionError('Workspace not found or UID not authorized.');
+                            }}
+                            className="flex gap-2"
+                          >
+                            <input
+                              type="text"
+                              value={targetWorkspaceInput}
+                              onChange={(e) => setTargetWorkspaceInput(e.target.value)}
+                              placeholder="Link Workspace ID..."
+                              className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-xs"
+                            />
+                            <button
+                              type="submit"
+                              className="inline-flex min-h-[38px] items-center gap-1 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white cursor-pointer"
+                            >
+                              <Link2 className="h-3.5 w-3.5" />
+                              <span>Link</span>
+                            </button>
+                          </form>
+
+                          {isOwnerAccount && cloudWorkspace && (
+                            <form
+                              onSubmit={async (e) => {
+                                e.preventDefault();
+                                setCloudActionError(null);
+                                const uid = newMemberUidInput.trim();
+                                if (!uid || cloudWorkspace.memberUids.includes(uid)) return;
+                                const ok = await onUpdateWorkspaceMembers([
+                                  ...cloudWorkspace.memberUids,
+                                  uid,
+                                ]);
+                                if (ok) setNewMemberUidInput('');
+                              }}
+                              className="flex gap-2 border-t border-slate-200 pt-3"
+                            >
+                              <input
+                                type="text"
+                                value={newMemberUidInput}
+                                onChange={(e) => setNewMemberUidInput(e.target.value)}
+                                placeholder="Authorize Device UID..."
+                                className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-xs"
+                              />
+                              <button
+                                type="submit"
+                                className="min-h-[38px] rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white cursor-pointer"
+                              >
+                                Add UID
+                              </button>
+                            </form>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* SUBTAB: SHARED LINES (ALL SECTIONS) */}
+              {securityModalTab === 'sharedLines' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 p-4">
+                    <div>
+                      <div className="text-sm font-semibold text-slate-900">
+                        Workspace Default Line Field
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        Global default when a section has no specific override.
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1 rounded-lg border border-slate-200 bg-white p-1">
+                      <button
+                        type="button"
+                        onClick={() => onUpdateSecurity({ ...security, lineEnabled: true })}
+                        className={`min-h-[34px] rounded-md px-3 text-xs font-semibold cursor-pointer ${
+                          security.lineEnabled ? 'bg-emerald-600 text-white' : 'text-slate-600'
+                        }`}
+                      >
+                        Enable
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onUpdateSecurity({ ...security, lineEnabled: false })}
+                        className={`min-h-[34px] rounded-md px-3 text-xs font-semibold cursor-pointer ${
+                          !security.lineEnabled ? 'bg-red-700 text-white' : 'text-slate-600'
+                        }`}
+                      >
+                        Disable
                       </button>
                     </div>
                   </div>
-                );
-              })()}
-            </div>
-          </form>
 
-          {lineFormError && (
-            <div className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-medium text-red-800">
-              {lineFormError}
-            </div>
-          )}
-
-          <div className="mt-5 divide-y divide-slate-200 rounded-xl border border-slate-200">
-            {filteredLines.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500">
-                {lines.length === 0
-                  ? 'No Lines added yet. Add AC Line, DC Line, or any custom Line above.'
-                  : `No Lines found for ${
-                      effectiveLineSettingsSection === '__SHARED__'
-                        ? 'Shared (All Sections)'
-                        : effectiveLineSettingsSection
-                    }. Add one above.`}
-              </div>
-            ) : (
-              filteredLines.map((line) => {
-                const isEditing = editingLineId === line.id;
-                const lineSecs = normalizeSectionNames(line.sectionNames);
-                return (
-                  <div
-                    key={line.id}
-                    className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+                  <form
+                    onSubmit={(e) =>
+                      handleAddLineForScope(
+                        e,
+                        sharedNewLineName,
+                        [],
+                        () => setSharedNewLineName(''),
+                        setSharedLineError
+                      )
+                    }
+                    className="flex gap-2"
                   >
-                    {isEditing ? (
-                      <div className="flex-1 space-y-2.5">
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="text"
-                            autoFocus
-                            value={editingLineName}
-                            onChange={(e) => {
-                              setLineFormError(null);
-                              setEditingLineName(e.target.value);
-                            }}
-                            className="min-h-[40px] flex-1 rounded-lg border border-blue-500 bg-white px-3 py-1.5 text-sm text-slate-900 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleSaveEditedLine(line)}
-                            className="min-h-[40px] rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
-                          >
-                            Save
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingLineId(null);
-                              setEditingLineName('');
-                              setEditingLineSectionNames([]);
-                              setEditingLineCustomSection('');
-                              setLineFormError(null);
-                            }}
-                            className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 hover:bg-slate-50 cursor-pointer"
-                            aria-label="Cancel edit"
-                          >
-                            <X className="h-4 w-4" />
-                          </button>
-                        </div>
+                    <input
+                      type="text"
+                      value={sharedNewLineName}
+                      onChange={(e) => {
+                        setSharedLineError(null);
+                        setSharedNewLineName(e.target.value);
+                      }}
+                      placeholder="Add shared Line (e.g. AC Line, DC Line)..."
+                      className="min-h-[42px] flex-1 rounded-lg border border-slate-300 px-3 text-xs"
+                    />
+                    <button
+                      type="submit"
+                      className="min-h-[42px] rounded-lg bg-blue-700 px-4 text-xs font-semibold text-white cursor-pointer"
+                    >
+                      Add Shared Line
+                    </button>
+                  </form>
 
-                        <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2">
-                          <button
-                            type="button"
-                            onClick={() => setEditingLineSectionNames([])}
-                            className={`min-h-[28px] rounded-md border px-2 py-0.5 text-[11px] font-semibold cursor-pointer ${
-                              normalizeSectionNames(editingLineSectionNames).length === 0
-                                ? 'border-[#0b1f3b] bg-[#0b1f3b] text-white'
-                                : 'border-slate-200 bg-white text-slate-700'
-                            }`}
-                          >
-                            All Sections (Shared)
-                          </button>
-                          {Array.from(
-                            new Set([
-                              ...loginSectionNames,
-                              ...normalizeSectionNames(editingLineSectionNames),
-                            ])
-                          ).map((sec) => {
-                            const active = normalizeSectionNames(editingLineSectionNames).some(
-                              (s) => s.toLowerCase() === sec.toLowerCase()
-                            );
-                            return (
-                              <button
-                                key={sec}
-                                type="button"
-                                onClick={() => {
-                                  const cur = normalizeSectionNames(editingLineSectionNames);
-                                  const next = active
-                                    ? cur.filter((x) => x.toLowerCase() !== sec.toLowerCase())
-                                    : [...cur, sec];
-                                  setEditingLineSectionNames(next);
-                                }}
-                                className={`min-h-[28px] rounded-md border px-2 py-0.5 text-[11px] font-semibold cursor-pointer ${
-                                  active
-                                    ? 'border-blue-700 bg-blue-50 text-blue-900'
-                                    : 'border-slate-200 bg-white text-slate-600'
-                                }`}
-                              >
-                                {active ? '✓ ' : ''}
-                                {sec}
-                              </button>
-                            );
-                          })}
-                          <input
-                            type="text"
-                            value={editingLineCustomSection}
-                            onChange={(e) => setEditingLineCustomSection(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                const clean = editingLineCustomSection.trim();
-                                if (!clean) return;
-                                setEditingLineSectionNames(
-                                  normalizeSectionNames([...editingLineSectionNames, clean])
-                                );
-                                setEditingLineCustomSection('');
-                              }
-                            }}
-                            placeholder="Add section..."
-                            className="min-h-[28px] w-28 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px]"
-                          />
-                        </div>
+                  {sharedLineError && (
+                    <div className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">
+                      {sharedLineError}
+                    </div>
+                  )}
+
+                  <div className="divide-y divide-slate-200 rounded-xl border border-slate-200">
+                    {sharedLines.length === 0 ? (
+                      <div className="p-4 text-center text-xs text-slate-500">
+                        No shared lines configured.
                       </div>
                     ) : (
-                      <>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-semibold text-slate-900">{line.name}</span>
-                            <span
-                              className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
-                                lineSecs.length > 0
-                                  ? 'border border-blue-200 bg-blue-50 text-blue-800'
-                                  : 'bg-slate-100 text-slate-600'
+                      sharedLines.map((line) => (
+                        <div
+                          key={line.id}
+                          className="flex items-center justify-between gap-3 px-4 py-3"
+                        >
+                          <span className="text-xs font-semibold text-slate-900">{line.name}</span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSaveLine({
+                                  ...line,
+                                  active: !line.active,
+                                  updatedAt: new Date().toISOString(),
+                                })
+                              }
+                              className={`min-h-[32px] rounded-lg border px-2.5 text-[11px] font-semibold cursor-pointer ${
+                                line.active
+                                  ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                                  : 'border-slate-300 bg-slate-100 text-slate-600'
                               }`}
                             >
-                              {lineSecs.length > 0 ? lineSecs.join(', ') : 'All Sections'}
-                            </span>
-                          </div>
-                          <div
-                            className={`mt-0.5 text-xs font-medium ${
-                              line.active ? 'text-emerald-700' : 'text-red-700'
-                            }`}
-                          >
-                            {line.active ? 'Active · Selectable on Entry' : 'Inactive · Blocked'}
+                              {line.active ? 'Active' : 'Inactive'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteLine(line.id)}
+                              className="min-h-[32px] rounded-lg border border-red-200 bg-red-50 px-2.5 text-[11px] font-semibold text-red-700 cursor-pointer"
+                            >
+                              Delete
+                            </button>
                           </div>
                         </div>
-
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onSaveLine({
-                                ...line,
-                                active: !line.active,
-                                updatedAt: new Date().toISOString(),
-                              });
-                              onNotify?.(
-                                line.active ? 'Line Deactivated' : 'Line Activated',
-                                `"${line.name}" is now ${line.active ? 'inactive' : 'active'}.`,
-                                'success'
-                              );
-                            }}
-                            className={`min-h-[36px] rounded-lg border px-3 py-1 text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                              line.active
-                                ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                                : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
-                            }`}
-                          >
-                            {line.active ? 'Active' : 'Inactive'}
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingLineId(line.id);
-                              setEditingLineName(line.name);
-                              setEditingLineSectionNames(normalizeSectionNames(line.sectionNames));
-                              setEditingLineCustomSection('');
-                              setLineFormError(null);
-                            }}
-                            className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                            <span>Edit</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onDeleteLine(line.id);
-                              onNotify?.('Line Deleted', `"${line.name}" removed from Settings.`, 'success');
-                            }}
-                            className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1 text-xs font-medium text-red-700 hover:bg-red-100 whitespace-nowrap cursor-pointer"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            <span>Delete</span>
-                          </button>
-                        </div>
-                      </>
+                      ))
                     )}
                   </div>
-                );
-              })
-            )}
-          </div>
-        </section>
-      )}
+                </div>
+              )}
 
-      {/* TAB 2: SECTION NAME / DEPARTMENT (NO INNER PASSWORD REQUIRED) */}
-      {settingsTab === 'department' && (
-        <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
-          <div className="flex items-start gap-3 border-b border-slate-200 pb-4">
-            <Tag className="mt-0.5 h-5 w-5 shrink-0 text-blue-700" />
-            <div>
-              <h3 className="text-base font-semibold text-slate-900">
-                Section / Department Name
-              </h3>
-              <p className="mt-0.5 text-xs text-slate-500">
-                Applied automatically to every entry in Excel&apos;s Department Name column and
-                export filenames (separate from Defect Responsible Section).
-              </p>
-            </div>
-          </div>
-
-          {isSectionUser ? (
-            <div className="mx-auto mt-5 max-w-xl rounded-xl border border-blue-200 bg-blue-50/70 p-5 text-xs text-blue-950 space-y-1.5">
-              <div className="font-semibold text-sm">
-                Assigned Section: {activeSection || userWorkspaceLink?.sectionName}
-              </div>
-              <p className="text-blue-900/90">
-                Your login account is locked to this Department Name by Main Office Admin. All
-                entries and summaries on this device automatically use this section.
-              </p>
-            </div>
-          ) : (
-            <form
-              onSubmit={handleSaveSection}
-              className="mx-auto mt-5 max-w-xl space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-5"
-            >
-              <div>
-                <label
-                  htmlFor="settings-active-section"
-                  className="block text-xs font-semibold text-slate-700"
-                >
-                  Active Department / Section Name
-                </label>
-                <input
-                  id="settings-active-section"
-                  type="text"
-                  list="settings-section-suggestions"
-                  value={sectionDraft}
-                  onChange={(e) => setSectionDraft(e.target.value)}
-                  placeholder="e.g. Ceiling Conveyor, Winding, Assembly..."
-                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                />
-                <datalist id="settings-section-suggestions">
-                  {loginSectionNames.map((secName) => (
-                    <option key={secName} value={secName} />
-                  ))}
-                </datalist>
-              </div>
-
-              <button
-                type="submit"
-                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
-              >
-                <CheckCircle2 className="h-4 w-4" />
-                <span>Save Section Name</span>
-              </button>
-            </form>
-          )}
-        </section>
-      )}
-
-      {/* TAB 2: 4-DIGIT EDIT / DELETE PIN */}
-      {settingsTab === 'pin' && (
-        <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
-          <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-4">
-            <div className="flex items-start gap-2.5">
-              <KeyRound className="mt-0.5 h-5 w-5 shrink-0 text-red-700" />
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Edit &amp; Delete 4-Digit PIN
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Requires 4-digit PIN confirmation before Edit, Delete, or Delete Old.
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={handleTogglePinClick}
-              className={`min-h-[38px] shrink-0 rounded-lg border px-3 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                security.pinEnabled
-                  ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                  : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              {security.pinEnabled ? 'PIN Active' : 'PIN Off'}
-            </button>
-          </div>
-
-          <form onSubmit={handleUpdatePin} className="mx-auto mt-5 max-w-lg space-y-4">
-            {pinError && (
-              <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
-                {pinError}
-              </div>
-            )}
-
-            <div>
-              <div className="flex items-center justify-between">
-                <label
-                  htmlFor="current-pin"
-                  className="block text-xs font-semibold text-slate-700"
-                >
-                  Current 4-Digit PIN
-                </label>
-                <button
-                  type="button"
-                  onClick={() => setShowPins((prev) => !prev)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
-                >
-                  {showPins ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                  <span>{showPins ? 'Hide' : 'Show'}</span>
-                </button>
-              </div>
-              <input
-                id="current-pin"
-                type={showPins ? 'text' : 'password'}
-                inputMode="numeric"
-                maxLength={4}
-                pattern="\d{4}"
-                value={currentPin}
-                onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                placeholder="••••"
-                className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm tracking-widest text-slate-900 focus:border-blue-600 focus:outline-none"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label
-                  htmlFor="new-pin"
-                  className="block text-xs font-semibold text-slate-700"
-                >
-                  New 4-Digit PIN
-                </label>
-                <input
-                  id="new-pin"
-                  type={showPins ? 'text' : 'password'}
-                  inputMode="numeric"
-                  maxLength={4}
-                  pattern="\d{4}"
-                  value={newPin}
-                  onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                  placeholder="4 digits"
-                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm tracking-widest text-slate-900 focus:border-blue-600 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="confirm-pin"
-                  className="block text-xs font-semibold text-slate-700"
-                >
-                  Confirm New PIN
-                </label>
-                <input
-                  id="confirm-pin"
-                  type={showPins ? 'text' : 'password'}
-                  inputMode="numeric"
-                  maxLength={4}
-                  pattern="\d{4}"
-                  value={confirmPin}
-                  onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                  placeholder="4 digits"
-                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm tracking-widest text-slate-900 focus:border-blue-600 focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
-            >
-              <KeyRound className="h-4 w-4" />
-              <span>Update 4-Digit PIN</span>
-            </button>
-          </form>
-        </section>
-      )}
-
-      {/* TAB 3: ONE UNIFIED SECURITY PASSWORD + PROTECTED AREA LOCKS */}
-      {settingsTab === 'passwords' && (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-          {/* Unified Security Password Form */}
-          <section className="flex flex-col rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
-            <div className="flex items-start gap-2.5 border-b border-slate-200 pb-4">
-              <Lock className="mt-0.5 h-5 w-5 shrink-0 text-blue-700" />
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Unified Security Password
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  One single password for the Main Settings Tab and Validation Tab.
-                </p>
-              </div>
-            </div>
-
-            <form
-              onSubmit={handleUpdateUnifiedPassword}
-              className="mt-5 flex flex-1 flex-col justify-between space-y-4"
-            >
-              <div className="space-y-4">
-                {masterPassError && (
-                  <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
-                    {masterPassError}
-                  </div>
-                )}
-
-                <div>
-                  <div className="flex items-center justify-between">
-                    <label
-                      htmlFor="current-master-pass"
-                      className="block text-xs font-semibold text-slate-700"
-                    >
-                      Current Security Password
-                    </label>
+              {/* SUBTAB: 4-DIGIT PIN */}
+              {securityModalTab === 'pin' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 p-4">
+                    <div>
+                      <div className="text-sm font-semibold text-slate-900">
+                        Edit &amp; Delete 4-Digit PIN
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        Requires PIN before Admin Edit, Delete, Section Delete, or Delete Old.
+                      </div>
+                    </div>
                     <button
                       type="button"
-                      onClick={() => setShowMasterPassFields((prev) => !prev)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                      onClick={handleTogglePinClick}
+                      className={`min-h-[36px] rounded-lg border px-3 text-xs font-semibold cursor-pointer ${
+                        security.pinEnabled
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                          : 'border-slate-300 bg-white text-slate-700'
+                      }`}
                     >
-                      {showMasterPassFields ? (
-                        <EyeOff className="h-3.5 w-3.5" />
-                      ) : (
-                        <Eye className="h-3.5 w-3.5" />
-                      )}
-                      <span>{showMasterPassFields ? 'Hide' : 'Show'}</span>
+                      {security.pinEnabled ? 'PIN Active' : 'PIN Off'}
                     </button>
                   </div>
-                  <input
-                    id="current-master-pass"
-                    type={showMasterPassFields ? 'text' : 'password'}
-                    value={currentMasterPass}
-                    onChange={(e) => setCurrentMasterPass(e.target.value)}
-                    placeholder="Enter current password"
-                    className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                  />
-                </div>
 
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <label
-                      htmlFor="new-master-pass"
-                      className="block text-xs font-semibold text-slate-700"
-                    >
-                      New Password
-                    </label>
+                  <form onSubmit={handleUpdatePin} className="space-y-3">
+                    {pinError && (
+                      <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+                        {pinError}
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-semibold text-slate-700">Current PIN</label>
+                      <button
+                        type="button"
+                        onClick={() => setShowPins((v) => !v)}
+                        className="text-[11px] font-medium text-slate-600 cursor-pointer"
+                      >
+                        {showPins ? 'Hide' : 'Show'}
+                      </button>
+                    </div>
                     <input
-                      id="new-master-pass"
-                      type={showMasterPassFields ? 'text' : 'password'}
-                      value={newMasterPass}
-                      onChange={(e) => setNewMasterPass(e.target.value)}
-                      placeholder="Min 4 characters"
-                      className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                      type={showPins ? 'text' : 'password'}
+                      inputMode="numeric"
+                      maxLength={4}
+                      value={currentPin}
+                      onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      className="min-h-[42px] w-full rounded-lg border border-slate-300 px-3 font-mono text-sm"
                     />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="confirm-master-pass"
-                      className="block text-xs font-semibold text-slate-700"
+                    <div className="grid grid-cols-2 gap-3">
+                      <input
+                        type={showPins ? 'text' : 'password'}
+                        inputMode="numeric"
+                        maxLength={4}
+                        value={newPin}
+                        onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                        placeholder="New 4-digit PIN"
+                        className="min-h-[42px] rounded-lg border border-slate-300 px-3 font-mono text-sm"
+                      />
+                      <input
+                        type={showPins ? 'text' : 'password'}
+                        inputMode="numeric"
+                        maxLength={4}
+                        value={confirmPin}
+                        onChange={(e) =>
+                          setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 4))
+                        }
+                        placeholder="Confirm PIN"
+                        className="min-h-[42px] rounded-lg border border-slate-300 px-3 font-mono text-sm"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="min-h-[42px] w-full rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white cursor-pointer"
                     >
-                      Confirm Password
-                    </label>
-                    <input
-                      id="confirm-master-pass"
-                      type={showMasterPassFields ? 'text' : 'password'}
-                      value={confirmMasterPass}
-                      onChange={(e) => setConfirmMasterPass(e.target.value)}
-                      placeholder="Repeat password"
-                      className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                    />
-                  </div>
+                      Update 4-Digit PIN
+                    </button>
+                  </form>
                 </div>
-              </div>
+              )}
 
-              <button
-                type="submit"
-                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 cursor-pointer"
-              >
-                <Lock className="h-4 w-4" />
-                <span>Update Unified Password</span>
-              </button>
-            </form>
-          </section>
-
-          {/* Protected Areas Switchboard */}
-          <section className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
-            <div>
-              <div className="flex items-start gap-2.5 border-b border-slate-200 pb-4">
-                <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700" />
-                <div>
-                  <h3 className="text-base font-semibold text-slate-900">
-                    Protected Tabs Lock Control
-                  </h3>
-                  <p className="mt-0.5 text-xs text-slate-500">
-                    Turn protection On or Off for Settings and Validation. Section Name inside
-                    Settings opens without an extra lock.
-                  </p>
-                </div>
-              </div>
-
-              <div className="divide-y divide-slate-200">
-                <div className="flex items-center justify-between gap-4 py-4">
-                  <div>
-                    <div className="text-sm font-semibold text-slate-900">Main Settings Tab</div>
-                    <div className="mt-0.5 text-xs text-slate-500">
-                      Locks the entire Settings tab (Lines, Section Name, PIN, Passwords)
+              {/* SUBTAB: PASSWORDS & TAB LOCKS */}
+              {securityModalTab === 'passwords' && (
+                <div className="space-y-5">
+                  <div className="divide-y divide-slate-200 rounded-xl border border-slate-200">
+                    <div className="flex items-center justify-between gap-3 p-4">
+                      <div>
+                        <div className="text-sm font-semibold text-slate-900">Settings Tab Lock</div>
+                        <div className="text-xs text-slate-500">
+                          Locks Settings tab with Security Password
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleToggleSettingsLockClick}
+                        className={`min-h-[36px] rounded-lg border px-3 text-xs font-semibold cursor-pointer ${
+                          security.settingsLockEnabled
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                            : 'border-slate-300 bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {security.settingsLockEnabled ? 'Locked (On)' : 'Open (Off)'}
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-3 p-4">
+                      <div>
+                        <div className="text-sm font-semibold text-slate-900">Validation Tab Lock</div>
+                        <div className="text-xs text-slate-500">
+                          Locks Models &amp; Parts catalog
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleToggleValidationLockClick}
+                        className={`min-h-[36px] rounded-lg border px-3 text-xs font-semibold cursor-pointer ${
+                          security.validationLockEnabled
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                            : 'border-slate-300 bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {security.validationLockEnabled ? 'Locked (On)' : 'Open (Off)'}
+                      </button>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleToggleSettingsLockClick}
-                    className={`min-h-[38px] shrink-0 rounded-lg border px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                      security.settingsLockEnabled
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                        : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
-                  >
-                    {security.settingsLockEnabled ? 'Locked (On)' : 'Open (Off)'}
-                  </button>
-                </div>
 
-                <div className="flex items-center justify-between gap-4 py-4">
-                  <div>
-                    <div className="text-sm font-semibold text-slate-900">Validation Tab</div>
-                    <div className="mt-0.5 text-xs text-slate-500">
-                      Locks Models, Parts &amp; Responsible Sections catalog
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      setSuperAdminPassError(null);
+                      if (!superAdminCurrentPass.trim()) {
+                        setSuperAdminPassError('Enter current Super Admin password.');
+                        return;
+                      }
+                      if (superAdminNewPass.length < 6) {
+                        setSuperAdminPassError('New password must be at least 6 characters.');
+                        return;
+                      }
+                      if (superAdminNewPass !== superAdminConfirmPass) {
+                        setSuperAdminPassError('New password and Confirm password do not match.');
+                        return;
+                      }
+                      if (onChangeSuperAdminPassword) {
+                        const err = await onChangeSuperAdminPassword(
+                          superAdminCurrentPass,
+                          superAdminNewPass
+                        );
+                        if (err) {
+                          setSuperAdminPassError(err);
+                          return;
+                        }
+                      }
+                      setSuperAdminCurrentPass('');
+                      setSuperAdminNewPass('');
+                      setSuperAdminConfirmPass('');
+                    }}
+                    className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/40 p-4"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <span className="text-xs font-semibold text-slate-900">
+                          Change Super Admin Login Password (
+                          <span className="font-mono text-blue-800">@adminqc</span>)
+                        </span>
+                        <p className="mt-0.5 text-[11px] text-slate-500">
+                          Updates the cloud login password for the Super Admin account.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowSuperAdminPassFields((v) => !v)}
+                        className="text-[11px] font-medium text-slate-600 cursor-pointer shrink-0"
+                      >
+                        {showSuperAdminPassFields ? 'Hide' : 'Show'}
+                      </button>
                     </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleToggleValidationLockClick}
-                    className={`min-h-[38px] shrink-0 rounded-lg border px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                      security.validationLockEnabled
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                        : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
+                    {superAdminPassError && (
+                      <div className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">
+                        {superAdminPassError}
+                      </div>
+                    )}
+                    <input
+                      type={showSuperAdminPassFields ? 'text' : 'password'}
+                      value={superAdminCurrentPass}
+                      onChange={(e) => {
+                        setSuperAdminPassError(null);
+                        setSuperAdminCurrentPass(e.target.value);
+                      }}
+                      placeholder="Current Super Admin password"
+                      className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                    />
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <input
+                        type={showSuperAdminPassFields ? 'text' : 'password'}
+                        value={superAdminNewPass}
+                        onChange={(e) => {
+                          setSuperAdminPassError(null);
+                          setSuperAdminNewPass(e.target.value);
+                        }}
+                        placeholder="New password (6+)"
+                        className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                      />
+                      <input
+                        type={showSuperAdminPassFields ? 'text' : 'password'}
+                        value={superAdminConfirmPass}
+                        onChange={(e) => {
+                          setSuperAdminPassError(null);
+                          setSuperAdminConfirmPass(e.target.value);
+                        }}
+                        placeholder="Confirm password"
+                        className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={cloudConnecting}
+                      className="min-h-[40px] w-full rounded-lg bg-[#0b1f3b] px-4 text-xs font-semibold text-white hover:bg-blue-900 disabled:opacity-50 cursor-pointer"
+                    >
+                      {cloudConnecting ? 'Updating...' : 'Update Super Admin Password'}
+                    </button>
+                  </form>
+
+                  <form
+                    onSubmit={handleUpdateUnifiedPassword}
+                    className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4"
                   >
-                    {security.validationLockEnabled ? 'Locked (On)' : 'Open (Off)'}
-                  </button>
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-slate-900">
+                        Update Unified Security Password
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowMasterPassFields((v) => !v)}
+                        className="text-[11px] font-medium text-slate-600 cursor-pointer"
+                      >
+                        {showMasterPassFields ? 'Hide' : 'Show'}
+                      </button>
+                    </div>
+                    {masterPassError && (
+                      <div className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">
+                        {masterPassError}
+                      </div>
+                    )}
+                    <input
+                      type={showMasterPassFields ? 'text' : 'password'}
+                      value={currentMasterPass}
+                      onChange={(e) => setCurrentMasterPass(e.target.value)}
+                      placeholder="Current password"
+                      className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                    />
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <input
+                        type={showMasterPassFields ? 'text' : 'password'}
+                        value={newMasterPass}
+                        onChange={(e) => setNewMasterPass(e.target.value)}
+                        placeholder="New password (4+)"
+                        className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                      />
+                      <input
+                        type={showMasterPassFields ? 'text' : 'password'}
+                        value={confirmMasterPass}
+                        onChange={(e) => setConfirmMasterPass(e.target.value)}
+                        placeholder="Confirm password"
+                        className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="min-h-[40px] w-full rounded-lg bg-blue-700 px-4 text-xs font-semibold text-white cursor-pointer"
+                    >
+                      Update Password
+                    </button>
+                  </form>
                 </div>
-              </div>
-            </div>
+              )}
 
-            <div className="mt-2 border-t border-slate-200 pt-3 text-xs text-slate-500">
-              Edit &amp; Delete actions on Defect Notes use the separate 4-Digit PIN tab.
+              {/* SUBTAB: APP INFO */}
+              {securityModalTab === 'system' && (
+                <dl className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-2">
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+                    <dt className="text-xs font-medium text-slate-500">Application</dt>
+                    <dd className="mt-1 font-semibold text-slate-900">
+                      Defect Note Database v2.0.0
+                    </dd>
+                    <dd className="mt-0.5 text-xs text-slate-600">
+                      Royal Fan Industry · Imran Chughtai
+                    </dd>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+                    <dt className="text-xs font-medium text-slate-500">Excel Export Format</dt>
+                    <dd className="mt-1 font-semibold text-slate-900">
+                      Entry Sheet + Pivot + Model &amp; Part
+                    </dd>
+                    <dd className="mt-0.5 text-xs text-slate-600">
+                      Entered By &amp; Revision By Inspector Tracking
+                    </dd>
+                  </div>
+                </dl>
+              )}
             </div>
-          </section>
-        </div>
-      )}
-
-      {/* TAB 5: APP & VERSION INFO */}
-      {settingsTab === 'system' && (
-        <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
-            <div>
-              <h3 className="text-base font-semibold text-slate-900">Application &amp; Version</h3>
-              <p className="mt-0.5 text-xs text-slate-500">
-                Defect Note Database v2.0.0 · Royal Fan Industry · Cloud Database &amp; Android APK
-              </p>
-            </div>
-            <span className="font-mono text-sm font-semibold text-slate-900">v2.0.0</span>
           </div>
-
-          <dl className="mt-4 grid grid-cols-1 gap-4 text-sm sm:grid-cols-2">
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-              <dt className="text-xs font-medium text-slate-500">Developer</dt>
-              <dd className="mt-1 font-semibold text-slate-900">Imran Chughtai</dd>
-              <dd className="mt-0.5 font-mono text-xs text-slate-600">
-                iimranchughtaii@gmail.com
-              </dd>
-            </div>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-              <dt className="text-xs font-medium text-slate-500">Excel Export Format</dt>
-              <dd className="mt-1 font-semibold text-slate-900">
-                Entry Sheet + Pivot + Model &amp; Part
-              </dd>
-              <dd className="mt-0.5 text-xs text-slate-600">
-                Times New Roman 11pt · Steel Blue Table Styling
-              </dd>
-            </div>
-          </dl>
-        </section>
+        </div>
       )}
 
       {/* VERIFY SECRET BEFORE DISABLING SECURITY */}
       {toggleVerifyMode && (
         <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 p-0 sm:items-center sm:p-4"
+          className="fixed inset-0 z-[70] flex items-end justify-center bg-slate-900/55 p-0 sm:items-center sm:p-4"
           role="dialog"
           aria-modal="true"
         >

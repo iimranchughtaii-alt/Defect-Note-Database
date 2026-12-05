@@ -167,7 +167,8 @@ service cloud.firestore {
           'id', 'workspaceOwnerId', 'memberUids', 'defectCode',
           'inspectionDate', 'sectionName', 'line', 'modelId', 'partId',
           'stage', 'disposition', 'affectedQty', 'dispositionReason',
-          'responsibleSection', 'createdBy', 'createdAt', 'updatedAt'
+          'responsibleSection', 'enteredByInspector', 'enteredByUsername',
+          'revisedByInspector', 'revisedAt', 'createdBy', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         isValidId(data.workspaceOwnerId) &&
@@ -183,6 +184,10 @@ service cloud.firestore {
         data.affectedQty is int && data.affectedQty >= 1 && data.affectedQty <= 1000000 &&
         data.dispositionReason is string && data.dispositionReason.size() >= 2 && data.dispositionReason.size() <= 500 &&
         data.responsibleSection is string && data.responsibleSection.size() >= 1 && data.responsibleSection.size() <= 120 &&
+        (!('enteredByInspector' in data) || (data.enteredByInspector is string && data.enteredByInspector.size() <= 120)) &&
+        (!('enteredByUsername' in data) || (data.enteredByUsername is string && data.enteredByUsername.size() <= 80)) &&
+        (!('revisedByInspector' in data) || (data.revisedByInspector is string && data.revisedByInspector.size() <= 120)) &&
+        (!('revisedAt' in data) || (data.revisedAt is string && data.revisedAt.size() <= 64)) &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -191,10 +196,11 @@ service cloud.firestore {
     function isValidSummaryFilter(f) {
       return f is map &&
         f.keys().hasAll(['datePreset', 'startDate', 'endDate', 'line', 'modelId', 'partId', 'stage', 'disposition', 'responsibleSection']) &&
-        f.keys().hasOnly(['datePreset', 'startDate', 'endDate', 'line', 'modelId', 'partId', 'stage', 'disposition', 'responsibleSection']) &&
+        f.keys().hasOnly(['datePreset', 'startDate', 'endDate', 'entrySection', 'line', 'modelId', 'partId', 'stage', 'disposition', 'responsibleSection']) &&
         f.datePreset in ['today', '7d', '30d', 'all', 'custom'] &&
         f.startDate is string && f.startDate.size() <= 20 &&
         f.endDate is string && f.endDate.size() <= 20 &&
+        (!('entrySection' in f) || (f.entrySection is string && f.entrySection.size() <= 120)) &&
         f.line is string && f.line.size() <= 80 &&
         f.modelId is string && f.modelId.size() <= 128 &&
         f.partId is string && f.partId.size() <= 128 &&
@@ -232,11 +238,12 @@ service cloud.firestore {
 
     function isValidUserWorkspaceLink(data) {
       return data.keys().hasAll(['uid', 'workspaceId', 'username', 'sectionName', 'role', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'workspaceId', 'username', 'sectionName', 'role', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'workspaceId', 'username', 'sectionName', 'inspectorName', 'role', 'updatedAt']) &&
         isValidId(data.uid) &&
         isValidId(data.workspaceId) &&
         data.username is string && data.username.size() >= 1 && data.username.size() <= 80 &&
         data.sectionName is string && data.sectionName.size() <= 120 &&
+        (!('inspectorName' in data) || (data.inspectorName is string && data.inspectorName.size() <= 120)) &&
         data.role in ['owner', 'section'] &&
         data.updatedAt is timestamp;
     }
@@ -248,7 +255,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'id', 'workspaceOwnerId', 'memberUids', 'username',
-          'email', 'sectionName', 'active', 'lineEnabled', 'createdBy', 'createdAt', 'updatedAt'
+          'email', 'sectionName', 'inspectorName', 'accessPassword',
+          'active', 'lineEnabled', 'createdBy', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         isValidId(data.workspaceOwnerId) &&
@@ -256,6 +264,8 @@ service cloud.firestore {
         data.username is string && data.username.size() >= 1 && data.username.size() <= 80 &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
         data.sectionName is string && data.sectionName.size() >= 1 && data.sectionName.size() <= 120 &&
+        (!('inspectorName' in data) || (data.inspectorName is string && data.inspectorName.size() >= 1 && data.inspectorName.size() <= 120)) &&
+        (!('accessPassword' in data) || (data.accessPassword is string && data.accessPassword.size() >= 4 && data.accessPassword.size() <= 64)) &&
         data.active is bool &&
         (!('lineEnabled' in data) || data.lineEnabled is bool) &&
         isValidId(data.createdBy) &&
@@ -263,8 +273,70 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidProposedNote(p) {
+      return p is map &&
+        p.keys().hasAll([
+          'defectCode', 'inspectionDate', 'sectionName', 'line',
+          'modelId', 'partId', 'stage', 'disposition',
+          'affectedQty', 'dispositionReason', 'responsibleSection'
+        ]) &&
+        p.keys().hasOnly([
+          'defectCode', 'inspectionDate', 'sectionName', 'line',
+          'modelId', 'partId', 'stage', 'disposition',
+          'affectedQty', 'dispositionReason', 'responsibleSection'
+        ]) &&
+        p.defectCode is string && p.defectCode.size() <= 32 && p.defectCode.matches('^[0-9]*$') &&
+        p.inspectionDate is string && p.inspectionDate.size() == 10 && p.inspectionDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        p.sectionName is string && p.sectionName.size() <= 120 &&
+        p.line is string && p.line.size() <= 80 &&
+        isValidId(p.modelId) &&
+        isValidId(p.partId) &&
+        p.stage in ['Before', 'After'] &&
+        p.disposition in ['Rejected', 'Rework'] &&
+        p.affectedQty is int && p.affectedQty >= 1 && p.affectedQty <= 1000000 &&
+        p.dispositionReason is string && p.dispositionReason.size() >= 2 && p.dispositionReason.size() <= 500 &&
+        p.responsibleSection is string && p.responsibleSection.size() >= 1 && p.responsibleSection.size() <= 120;
+    }
+
+    function isValidChangeRequest(data) {
+      return data.keys().hasAll([
+          'id', 'workspaceOwnerId', 'memberUids', 'noteId',
+          'requestType', 'status', 'sectionName',
+          'requestedByUid', 'requestedByUsername', 'requestedByInspector',
+          'reason', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workspaceOwnerId', 'memberUids', 'noteId',
+          'requestType', 'status', 'sectionName',
+          'requestedByUid', 'requestedByUsername', 'requestedByInspector',
+          'reason', 'proposedNote', 'reviewedBy', 'reviewedAt', 'reviewNote',
+          'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.workspaceOwnerId) &&
+        isValidMemberList(data.memberUids) &&
+        isValidId(data.noteId) &&
+        data.requestType in ['edit', 'delete'] &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        data.sectionName is string && data.sectionName.size() <= 120 &&
+        isValidId(data.requestedByUid) &&
+        data.requestedByUsername is string && data.requestedByUsername.size() >= 1 && data.requestedByUsername.size() <= 80 &&
+        data.requestedByInspector is string && data.requestedByInspector.size() >= 1 && data.requestedByInspector.size() <= 120 &&
+        data.reason is string && data.reason.size() <= 500 &&
+        (!('proposedNote' in data) || isValidProposedNote(data.proposedNote)) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 128)) &&
+        (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 64)) &&
+        (!('reviewNote' in data) || (data.reviewNote is string && data.reviewNote.size() <= 300)) &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     match /userWorkspaces/{targetUid} {
-      allow get: if isSignedIn() && isValidId(targetUid) && request.auth.uid == targetUid;
+      allow get: if isSignedIn() && isValidId(targetUid) && (
+        request.auth.uid == targetUid ||
+        (resource != null && existing().workspaceId is string && isWorkspaceOwner(existing().workspaceId) && existing().role == 'section')
+      );
       allow list: if false;
       allow create: if isSignedIn() &&
         isValidId(targetUid) &&
@@ -280,9 +352,10 @@ service cloud.firestore {
         isValidUserWorkspaceLink(incoming()) &&
         incoming().uid == existing().uid &&
         incoming().workspaceId == existing().workspaceId &&
+        incoming().role == existing().role &&
         incoming().updatedAt == request.time &&
         (
-          (request.auth.uid == targetUid && incoming().role == existing().role) ||
+          request.auth.uid == targetUid ||
           (isWorkspaceOwner(existing().workspaceId) && existing().role == 'section')
         );
       allow delete: if isSignedIn() &&
@@ -339,14 +412,17 @@ service cloud.firestore {
       allow delete: if false;
 
       match /sectionAccounts/{accountId} {
-        allow get: if isValidId(workspaceId) && isValidId(accountId) && isWorkspaceMember(workspaceId);
-        allow list: if isSignedIn() &&
-          (existing().workspaceOwnerId == request.auth.uid || request.auth.uid in existing().memberUids);
+        allow get: if isValidId(workspaceId) && isValidId(accountId) && (
+          isWorkspaceOwner(workspaceId) ||
+          (isWorkspaceMember(workspaceId) && accountId == request.auth.uid)
+        );
+        allow list: if isSignedIn() && existing().workspaceOwnerId == request.auth.uid;
 
         allow create: if isSignedIn() &&
           isValidId(workspaceId) &&
           isValidId(accountId) &&
           isValidSectionAccount(incoming()) &&
+          'inspectorName' in incoming() &&
           incoming().id == accountId &&
           incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time &&
@@ -366,7 +442,7 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           isWorkspaceOwner(workspaceId) &&
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['sectionName', 'active', 'lineEnabled', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['sectionName', 'inspectorName', 'accessPassword', 'active', 'lineEnabled', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
           );
 
@@ -386,7 +462,7 @@ service cloud.firestore {
           incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          isWorkspaceMember(workspaceId) &&
+          isWorkspaceOwner(workspaceId) &&
           incoming().workspaceOwnerId == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId &&
           incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids;
 
@@ -399,10 +475,10 @@ service cloud.firestore {
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isWorkspaceMember(workspaceId) &&
+          isWorkspaceOwner(workspaceId) &&
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'sectionNames', 'updatedAt']) ||
-            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
           );
 
         allow delete: if isValidId(workspaceId) && isValidId(modelId) && isWorkspaceOwner(workspaceId);
@@ -421,7 +497,7 @@ service cloud.firestore {
           incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          isWorkspaceMember(workspaceId) &&
+          isWorkspaceOwner(workspaceId) &&
           incoming().workspaceOwnerId == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId &&
           incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids;
 
@@ -434,10 +510,10 @@ service cloud.firestore {
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isWorkspaceMember(workspaceId) &&
+          isWorkspaceOwner(workspaceId) &&
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'compatibleModelIds', 'allowedDispositions', 'active', 'sectionNames', 'updatedAt']) ||
-            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
           );
 
         allow delete: if isValidId(workspaceId) && isValidId(partId) && isWorkspaceOwner(workspaceId);
@@ -456,7 +532,7 @@ service cloud.firestore {
           incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          isWorkspaceMember(workspaceId) &&
+          isWorkspaceOwner(workspaceId) &&
           incoming().workspaceOwnerId == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId &&
           incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids;
 
@@ -469,10 +545,10 @@ service cloud.firestore {
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isWorkspaceMember(workspaceId) &&
+          isWorkspaceOwner(workspaceId) &&
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'active', 'sectionNames', 'updatedAt']) ||
-            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
           );
 
         allow delete: if isValidId(workspaceId) && isValidId(sectionId) && isWorkspaceOwner(workspaceId);
@@ -491,7 +567,7 @@ service cloud.firestore {
           incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          isWorkspaceMember(workspaceId) &&
+          isWorkspaceOwner(workspaceId) &&
           incoming().workspaceOwnerId == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId &&
           incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids;
 
@@ -504,13 +580,13 @@ service cloud.firestore {
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isWorkspaceMember(workspaceId) &&
+          isWorkspaceOwner(workspaceId) &&
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'active', 'sectionNames', 'updatedAt']) ||
-            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
           );
 
-        allow delete: if isValidId(workspaceId) && isValidId(lineId) && isWorkspaceMember(workspaceId);
+        allow delete: if isValidId(workspaceId) && isValidId(lineId) && isWorkspaceOwner(workspaceId);
       }
 
       match /notes/{noteId} {
@@ -541,19 +617,20 @@ service cloud.firestore {
           incoming().createdBy == existing().createdBy &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          isWorkspaceMember(workspaceId) &&
+          isWorkspaceOwner(workspaceId) &&
           exists(/databases/$(database)/documents/workspaces/$(workspaceId)/models/$(incoming().modelId)) &&
           exists(/databases/$(database)/documents/workspaces/$(workspaceId)/parts/$(incoming().partId)) &&
           (
             incoming().diff(existing()).affectedKeys().hasOnly([
               'defectCode', 'inspectionDate', 'sectionName', 'line',
               'modelId', 'partId', 'stage', 'disposition',
-              'affectedQty', 'dispositionReason', 'responsibleSection', 'updatedAt'
+              'affectedQty', 'dispositionReason', 'responsibleSection',
+              'enteredByInspector', 'enteredByUsername', 'revisedByInspector', 'revisedAt', 'updatedAt'
             ]) ||
-            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
           );
 
-        allow delete: if isValidId(workspaceId) && isValidId(noteId) && isWorkspaceMember(workspaceId);
+        allow delete: if isValidId(workspaceId) && isValidId(noteId) && isWorkspaceOwner(workspaceId);
       }
 
       match /snapshots/{snapshotId} {
@@ -585,7 +662,51 @@ service cloud.firestore {
           isWorkspaceOwner(workspaceId) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']);
 
-        allow delete: if isValidId(workspaceId) && isValidId(snapshotId) && isWorkspaceMember(workspaceId);
+        allow delete: if isValidId(workspaceId) && isValidId(snapshotId) && (
+          isWorkspaceOwner(workspaceId) ||
+          (isWorkspaceMember(workspaceId) && existing().createdBy == request.auth.uid)
+        );
+      }
+
+      match /changeRequests/{requestId} {
+        allow get: if isValidId(workspaceId) && isValidId(requestId) && isWorkspaceMember(workspaceId);
+        allow list: if isSignedIn() &&
+          (existing().workspaceOwnerId == request.auth.uid || request.auth.uid in existing().memberUids);
+
+        allow create: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(requestId) &&
+          isValidChangeRequest(incoming()) &&
+          incoming().id == requestId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().requestedByUid == request.auth.uid &&
+          incoming().status == 'pending' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId) &&
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId)/notes/$(incoming().noteId)) &&
+          incoming().workspaceOwnerId == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId &&
+          incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(requestId) &&
+          isValidChangeRequest(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().workspaceOwnerId == existing().workspaceOwnerId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().requestedByUid == existing().requestedByUid &&
+          incoming().noteId == existing().noteId &&
+          incoming().requestType == existing().requestType &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceOwner(workspaceId) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'reviewedAt', 'reviewNote', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+          );
+
+        allow delete: if isValidId(workspaceId) && isValidId(requestId) && isWorkspaceOwner(workspaceId);
       }
     }
   }

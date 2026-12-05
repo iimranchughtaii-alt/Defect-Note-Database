@@ -73,7 +73,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
   onSavePart,
   onSaveSection,
 }) => {
-  const isSectionUser = userRole === 'section' && Boolean(activeSection.trim());
+  const isSectionUser = userRole === 'section';
   const lockedSectionName = activeSection.trim();
   const [subTab, setSubTab] = useState<SubTab>('models');
   const [catalogSectionFilter, setCatalogSectionFilter] = useState<string>(() =>
@@ -84,6 +84,11 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
       setCatalogSectionFilter(activeSection.trim());
     }
   }, [userRole, activeSection]);
+  useEffect(() => {
+    if (isSectionUser && subTab === 'tester') {
+      setSubTab('models');
+    }
+  }, [isSectionUser, subTab]);
   const [customModalSection, setCustomModalSection] = useState('');
   const [unlockPasswordInput, setUnlockPasswordInput] = useState('');
   const [showUnlockPassword, setShowUnlockPassword] = useState(false);
@@ -153,7 +158,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
 
   const scopedModels = useMemo(
     () =>
-      isSectionUser
+      isSectionUser && lockedSectionName
         ? models.filter((m) => matchesSectionScope(m.sectionNames, lockedSectionName))
         : models,
     [isSectionUser, lockedSectionName, models]
@@ -161,7 +166,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
 
   const scopedParts = useMemo(
     () =>
-      isSectionUser
+      isSectionUser && lockedSectionName
         ? parts.filter((p) => matchesSectionScope(p.sectionNames, lockedSectionName))
         : parts,
     [isSectionUser, lockedSectionName, parts]
@@ -169,7 +174,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
 
   const scopedSections = useMemo(
     () =>
-      isSectionUser
+      isSectionUser && lockedSectionName
         ? sections.filter((s) => matchesSectionScope(s.sectionNames, lockedSectionName))
         : sections,
     [isSectionUser, lockedSectionName, sections]
@@ -276,11 +281,12 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
   const auditRows = useMemo(() => {
     const modelMap = new Map(models.map((m) => [m.id, m]));
     const partMap = new Map(parts.map((p) => [p.id, p]));
-    const visibleAuditNotes = isSectionUser
-      ? notes.filter(
-          (n) => (n.sectionName ?? '').trim().toLowerCase() === lockedSectionName.toLowerCase()
-        )
-      : notes;
+    const visibleAuditNotes =
+      isSectionUser && lockedSectionName
+        ? notes.filter(
+            (n) => (n.sectionName ?? '').trim().toLowerCase() === lockedSectionName.toLowerCase()
+          )
+        : notes;
     return visibleAuditNotes.map((note) => {
       const noteSec = (note.sectionName ?? '').trim().toLowerCase();
       const matchedAcc = noteSec
@@ -322,6 +328,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
   };
 
   const openNewModel = () => {
+    if (isSectionUser) return;
     setModelFormError(null);
     setCustomModalSection('');
     setEditingModel({
@@ -335,7 +342,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
 
   const handleSaveModelForm = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingModel) return;
+    if (isSectionUser || !editingModel) return;
 
     const name = editingModel.name.trim();
     if (!name) {
@@ -368,6 +375,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
   };
 
   const openNewPart = () => {
+    if (isSectionUser) return;
     setPartFormError(null);
     setCustomModalSection('');
     const preselectedSections = defaultNewSectionNames();
@@ -386,7 +394,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
 
   const handleSavePartForm = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingPart) return;
+    if (isSectionUser || !editingPart) return;
 
     const name = editingPart.name.trim();
     if (!name) {
@@ -423,6 +431,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
   };
 
   const openNewSection = () => {
+    if (isSectionUser) return;
     setSectionFormError(null);
     setCustomModalSection('');
     setEditingSection({
@@ -436,7 +445,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
 
   const handleSaveSectionForm = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingSection) return;
+    if (isSectionUser || !editingSection) return;
 
     const name = editingSection.name.trim();
     if (!name) {
@@ -481,7 +490,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
     }
   };
 
-  if (validationLockEnabled && !isUnlocked) {
+  if (!isSectionUser && validationLockEnabled && !isUnlocked) {
     return (
       <div className="mx-auto max-w-md py-6">
         <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
@@ -560,6 +569,23 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {isSectionUser && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/80 px-4 py-3 text-xs text-blue-950">
+          <div className="flex items-center gap-2 font-medium">
+            <Lock className="h-4 w-4 shrink-0 text-blue-700" />
+            <span>
+              <strong>View Only:</strong> Floor users cannot add, edit, or delete Models, Parts, or
+              Responsible Sections. Contact Admin for catalog changes.
+            </span>
+          </div>
+          {lockedSectionName && (
+            <span className="rounded-md bg-blue-700 px-2.5 py-1 text-[11px] font-semibold text-white">
+              {lockedSectionName}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* SUB-NAVIGATION */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1">
@@ -596,17 +622,19 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
           >
             Responsible Sections ({isSectionUser ? scopedSections.length : sections.length})
           </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('tester')}
-            className={`min-h-[40px] rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-              subTab === 'tester'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Validation Tester
-          </button>
+          {!isSectionUser && (
+            <button
+              type="button"
+              onClick={() => setSubTab('tester')}
+              className={`min-h-[40px] rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                subTab === 'tester'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Validation Tester
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setSubTab('audit')}
@@ -620,51 +648,53 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {validationLockEnabled && (
-            <button
-              type="button"
-              onClick={onLock}
-              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-            >
-              <Lock className="h-4 w-4 text-slate-600" />
-              <span>Lock</span>
-            </button>
-          )}
+        {!isSectionUser && (
+          <div className="flex flex-wrap items-center gap-2">
+            {validationLockEnabled && (
+              <button
+                type="button"
+                onClick={onLock}
+                className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+              >
+                <Lock className="h-4 w-4 text-slate-600" />
+                <span>Lock</span>
+              </button>
+            )}
 
-          {subTab === 'models' && (
-            <button
-              type="button"
-              onClick={openNewModel}
-              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
-            >
-              <Plus className="h-4 w-4" />
-              <span>Add Model</span>
-            </button>
-          )}
+            {subTab === 'models' && (
+              <button
+                type="button"
+                onClick={openNewModel}
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Add Model</span>
+              </button>
+            )}
 
-          {subTab === 'parts' && (
-            <button
-              type="button"
-              onClick={openNewPart}
-              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
-            >
-              <Plus className="h-4 w-4" />
-              <span>Add Part</span>
-            </button>
-          )}
+            {subTab === 'parts' && (
+              <button
+                type="button"
+                onClick={openNewPart}
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Add Part</span>
+              </button>
+            )}
 
-          {subTab === 'sections' && (
-            <button
-              type="button"
-              onClick={openNewSection}
-              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
-            >
-              <Plus className="h-4 w-4" />
-              <span>Add Section</span>
-            </button>
-          )}
-        </div>
+            {subTab === 'sections' && (
+              <button
+                type="button"
+                onClick={openNewSection}
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Add Section</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* SECTION FILTER BAR FOR MODELS, PARTS & RESPONSIBLE SECTIONS */}
@@ -674,10 +704,10 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-700">
               <span className="font-semibold text-slate-500">User Section:</span>
               <span className="rounded-lg border border-blue-700 bg-blue-700 px-2.5 py-1 text-xs font-semibold text-white">
-                {lockedSectionName}
+                {lockedSectionName || 'Assigned Section'}
               </span>
               <span className="text-[11px] text-slate-500">
-                Showing items assigned to {lockedSectionName} + shared all-section items.
+                Showing items assigned to {lockedSectionName || 'your section'} + shared all-section items (Read Only).
               </span>
             </div>
           ) : (
@@ -847,21 +877,23 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setModelFormError(null);
-                        setCustomModalSection('');
-                        setEditingModel({
-                          ...m,
-                          sectionNames: normalizeSectionNames(m.sectionNames),
-                        });
-                      }}
-                      className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                      <span>Edit</span>
-                    </button>
+                    {!isSectionUser && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModelFormError(null);
+                          setCustomModalSection('');
+                          setEditingModel({
+                            ...m,
+                            sectionNames: normalizeSectionNames(m.sectionNames),
+                          });
+                        }}
+                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        <span>Edit</span>
+                      </button>
+                    )}
                   </div>
                 );
               })
@@ -958,22 +990,24 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPartFormError(null);
-                        setCustomModalSection('');
-                        setEditingPart({
-                          ...p,
-                          sectionNames: normalizeSectionNames(p.sectionNames),
-                          allowedDispositions: ['Rejected', 'Rework'],
-                        });
-                      }}
-                      className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                      <span>Edit</span>
-                    </button>
+                    {!isSectionUser && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPartFormError(null);
+                          setCustomModalSection('');
+                          setEditingPart({
+                            ...p,
+                            sectionNames: normalizeSectionNames(p.sectionNames),
+                            allowedDispositions: ['Rejected', 'Rework'],
+                          });
+                        }}
+                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        <span>Edit</span>
+                      </button>
+                    )}
                   </div>
                 );
               })
@@ -1052,21 +1086,23 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
                       </span>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSectionFormError(null);
-                        setCustomModalSection('');
-                        setEditingSection({
-                          ...sec,
-                          sectionNames: normalizeSectionNames(sec.sectionNames),
-                        });
-                      }}
-                      className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                      <span>Edit</span>
-                    </button>
+                    {!isSectionUser && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSectionFormError(null);
+                          setCustomModalSection('');
+                          setEditingSection({
+                            ...sec,
+                            sectionNames: normalizeSectionNames(sec.sectionNames),
+                          });
+                        }}
+                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        <span>Edit</span>
+                      </button>
+                    )}
                   </div>
                 );
               })
@@ -1076,7 +1112,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
       )}
 
       {/* VALIDATION TESTER */}
-      {subTab === 'tester' && (
+      {!isSectionUser && subTab === 'tester' && (
         <section className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <div className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
             <div className="flex items-center gap-2 border-b border-slate-200 pb-4">
@@ -1354,7 +1390,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
       )}
 
       {/* MODEL MODAL */}
-      {editingModel && (
+      {!isSectionUser && editingModel && (
         <div
           className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 p-0 sm:items-center sm:p-4"
           role="dialog"
@@ -1549,7 +1585,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
       )}
 
       {/* PART MODAL */}
-      {editingPart && (
+      {!isSectionUser && editingPart && (
         <div
           className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 p-0 sm:items-center sm:p-4"
           role="dialog"
@@ -1751,7 +1787,7 @@ export const ValidationCatalogView: React.FC<ValidationCatalogViewProps> = ({
       )}
 
       {/* RESPONSIBLE SECTION MODAL */}
-      {editingSection && (
+      {!isSectionUser && editingSection && (
         <div
           className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 p-0 sm:items-center sm:p-4"
           role="dialog"
