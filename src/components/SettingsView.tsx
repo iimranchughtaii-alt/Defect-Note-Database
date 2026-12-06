@@ -19,6 +19,7 @@ import {
   Monitor,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
   SlidersHorizontal,
@@ -107,6 +108,9 @@ interface SettingsViewProps {
   onDeleteSectionAccount: (accountId: string) => Promise<void>;
   onDeleteAllSectionAccounts?: () => Promise<void> | void;
   onCloudSignOut: () => Promise<void>;
+  onManualCloudSync?: () => Promise<void> | void;
+  isSyncingCloud?: boolean;
+  pendingSyncCount?: number;
   onConnectWorkspace: (targetWorkspaceId: string) => Promise<boolean>;
   onUseOwnWorkspace: () => Promise<void>;
   onUpdateWorkspaceMembers: (memberUids: string[]) => Promise<boolean>;
@@ -145,6 +149,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDeleteSectionAccount,
   onDeleteAllSectionAccounts,
   onCloudSignOut,
+  onManualCloudSync,
+  isSyncingCloud = false,
+  pendingSyncCount = 0,
   onConnectWorkspace,
   onUseOwnWorkspace,
   onUpdateWorkspaceMembers,
@@ -696,15 +703,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             {cloudUser && (
-              <button
-                type="button"
-                disabled={cloudConnecting}
-                onClick={() => void onCloudSignOut()}
-                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 whitespace-nowrap cursor-pointer"
-              >
-                <LogOut className="h-4 w-4" />
-                <span>Log Out</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {onManualCloudSync && (
+                  <button
+                    type="button"
+                    disabled={cloudConnecting || isSyncingCloud}
+                    onClick={() => void onManualCloudSync()}
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-blue-300 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-900 hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`h-4 w-4 ${isSyncingCloud ? 'animate-spin' : ''}`}
+                    />
+                    <span>
+                      {isSyncingCloud
+                        ? 'Syncing...'
+                        : pendingSyncCount > 0
+                          ? `Sync Now (${pendingSyncCount})`
+                          : 'Sync Now'}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={cloudConnecting}
+                  onClick={() => void onCloudSignOut()}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  <LogOut className="h-4 w-4" />
+                  <span>Log Out</span>
+                </button>
+              </div>
             )}
           </div>
 
@@ -2394,6 +2422,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
+                          {onManualCloudSync && (
+                            <button
+                              type="button"
+                              disabled={cloudConnecting || isSyncingCloud}
+                              onClick={() => void onManualCloudSync()}
+                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 cursor-pointer"
+                            >
+                              <RefreshCw
+                                className={`h-3.5 w-3.5 ${isSyncingCloud ? 'animate-spin' : ''}`}
+                              />
+                              <span>
+                                {isSyncingCloud
+                                  ? 'Syncing...'
+                                  : pendingSyncCount > 0
+                                    ? `Sync Now (${pendingSyncCount})`
+                                    : 'Sync Now'}
+                              </span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => setSecurityModalTab('passwords')}

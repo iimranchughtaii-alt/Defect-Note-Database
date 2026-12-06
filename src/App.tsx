@@ -18,6 +18,7 @@ import {
   LayoutDashboard,
   Mail,
   Monitor,
+  RefreshCw,
   RotateCcw,
   Settings,
   ShieldCheck,
@@ -391,6 +392,7 @@ export function App() {
   const isOnline = useOnlineStatus();
   const [offlineQueue, setOfflineQueue] = useState<OfflineQueueItem[]>(() => loadOfflineQueue());
   const [isSyncingQueue, setIsSyncingQueue] = useState(false);
+  const [isManualSyncing, setIsManualSyncing] = useState(false);
   const [showCloudModal, setShowCloudModal] = useState(false);
   const [modalUsername, setModalUsername] = useState('');
   const [modalPassword, setModalPassword] = useState('');
@@ -535,13 +537,13 @@ export function App() {
     }
   };
 
-  const flushOfflineQueue = async (silent = false): Promise<void> => {
+  const flushOfflineQueue = async (silent = false): Promise<number> => {
     const user = cloudUserRef.current;
     const ws = cloudWorkspaceRef.current;
-    if (!user || !ws) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-    if (isSyncingQueueRef.current) return;
-    if (offlineQueueRef.current.length === 0) return;
+    if (!user || !ws) return 0;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return 0;
+    if (isSyncingQueueRef.current) return 0;
+    if (offlineQueueRef.current.length === 0) return 0;
 
     isSyncingQueueRef.current = true;
     setIsSyncingQueue(true);
@@ -578,9 +580,51 @@ export function App() {
           'success'
         );
       }
+      return syncedCount;
     } finally {
       isSyncingQueueRef.current = false;
       setIsSyncingQueue(false);
+    }
+  };
+
+  const handleManualCloudSync = async (): Promise<void> => {
+    const user = cloudUserRef.current;
+    const ws = cloudWorkspaceRef.current;
+    if (!user || !ws) {
+      setShowCloudModal(true);
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      notify(
+        'Offline Mode',
+        'Internet is offline. Changes remain saved locally and will sync automatically when online.',
+        'error'
+      );
+      return;
+    }
+    if (isManualSyncing) return;
+
+    setIsManualSyncing(true);
+    try {
+      const flushedCount = await flushOfflineQueue(true);
+      const lockedSec =
+        userWorkspaceLink?.role === 'section'
+          ? activeSection || userWorkspaceLink.sectionName || null
+          : null;
+      attachWorkspaceStream(ws, user.uid, lockedSec);
+      setCloudFatalError(null);
+      notify(
+        flushedCount > 0 ? 'Cloud Synced & Refreshed' : 'Cloud Refreshed',
+        flushedCount > 0
+          ? `${flushedCount} pending change(s) uploaded and live cloud workspace refreshed.`
+          : 'Live cloud sync refreshed. All records are up to date.',
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to refresh cloud sync right now.';
+      notify('Sync Error', msg, 'error');
+    } finally {
+      setIsManualSyncing(false);
     }
   };
 
@@ -2878,27 +2922,44 @@ export function App() {
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowCloudModal(true)}
-            className="flex min-h-[42px] w-full items-center justify-between rounded-lg border border-white/15 bg-white/10 px-3 py-2 text-left text-xs font-medium text-white transition-colors hover:bg-white/15 cursor-pointer"
-          >
-            <span className="flex min-w-0 items-center gap-2">
-              <Cloud className="h-4 w-4 shrink-0 text-sky-300" />
-              <span className="truncate">
-                {cloudUser
-                  ? userWorkspaceLink?.role === 'section'
-                    ? `${currentInspectorName} · ${userWorkspaceLink.sectionName}`
-                    : formatUsernameDisplay(
-                        userWorkspaceLink?.username ||
-                          cloudUser.email ||
-                          cloudUser.displayName ||
-                          'Office Cloud'
-                      )
-                  : 'Sign In'}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowCloudModal(true)}
+              className="flex min-h-[42px] min-w-0 flex-1 items-center justify-between rounded-lg border border-white/15 bg-white/10 px-3 py-2 text-left text-xs font-medium text-white transition-colors hover:bg-white/15 cursor-pointer"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Cloud className="h-4 w-4 shrink-0 text-sky-300" />
+                <span className="truncate">
+                  {cloudUser
+                    ? userWorkspaceLink?.role === 'section'
+                      ? `${currentInspectorName} · ${userWorkspaceLink.sectionName}`
+                      : formatUsernameDisplay(
+                          userWorkspaceLink?.username ||
+                            cloudUser.email ||
+                            cloudUser.displayName ||
+                            'Office Cloud'
+                        )
+                    : 'Sign In'}
+                </span>
               </span>
-            </span>
-          </button>
+            </button>
+
+            {cloudUser && (
+              <button
+                type="button"
+                disabled={cloudConnecting || isManualSyncing || isSyncingQueue}
+                onClick={() => void handleManualCloudSync()}
+                title="Sync Now / Refresh Cloud"
+                aria-label="Sync Now / Refresh Cloud"
+                className="flex min-h-[42px] min-w-[42px] shrink-0 items-center justify-center rounded-lg border border-white/15 bg-white/10 px-2.5 text-xs font-semibold text-sky-200 transition-colors hover:bg-white/20 hover:text-white disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`h-4 w-4 ${isManualSyncing || isSyncingQueue ? 'animate-spin' : ''}`}
+                />
+              </button>
+            )}
+          </div>
 
           {!isSectionUser && (
             <button
@@ -2998,6 +3059,30 @@ export function App() {
                     : 'Sign In'}
               </span>
             </button>
+
+            {cloudUser && (
+              <button
+                type="button"
+                disabled={cloudConnecting || isManualSyncing || isSyncingQueue}
+                onClick={() => void handleManualCloudSync()}
+                title="Sync Now / Refresh Cloud"
+                aria-label="Sync Now / Refresh Cloud"
+                className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-lg border border-blue-300 bg-blue-50 px-2.5 py-2 text-xs font-semibold text-blue-900 transition-colors hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`h-4 w-4 shrink-0 ${
+                    isManualSyncing || isSyncingQueue ? 'animate-spin' : ''
+                  }`}
+                />
+                <span className="hidden sm:inline">
+                  {isManualSyncing || isSyncingQueue
+                    ? 'Syncing...'
+                    : offlineQueue.length > 0
+                      ? `Sync (${offlineQueue.length})`
+                      : 'Sync Now'}
+                </span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -3180,6 +3265,9 @@ export function App() {
                 onDeleteSectionAccount={handleDeleteSectionAccount}
                 onDeleteAllSectionAccounts={handleDeleteAllSectionAccounts}
                 onCloudSignOut={handleCloudSignOut}
+                onManualCloudSync={handleManualCloudSync}
+                isSyncingCloud={isManualSyncing || isSyncingQueue}
+                pendingSyncCount={offlineQueue.length}
                 onConnectWorkspace={handleConnectWorkspace}
                 onUseOwnWorkspace={handleUseOwnWorkspace}
                 onUpdateWorkspaceMembers={handleUpdateWorkspaceMembers}
@@ -3666,21 +3754,43 @@ export function App() {
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowCloudModal(false);
-                      setActiveTab('settings');
-                    }}
-                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
-                  >
-                    <Monitor className="h-3.5 w-3.5 text-blue-700" />
-                    <span>
-                      {cloudWorkspace?.ownerId === cloudUser.uid
-                        ? 'Manage Section Logins'
-                        : 'Cloud Settings'}
-                    </span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={cloudConnecting || isManualSyncing || isSyncingQueue}
+                      onClick={() => void handleManualCloudSync()}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-blue-300 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-900 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${
+                          isManualSyncing || isSyncingQueue ? 'animate-spin' : ''
+                        }`}
+                      />
+                      <span>
+                        {isManualSyncing || isSyncingQueue
+                          ? 'Syncing...'
+                          : offlineQueue.length > 0
+                            ? `Sync Now (${offlineQueue.length})`
+                            : 'Sync Now'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCloudModal(false);
+                        setActiveTab('settings');
+                      }}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                    >
+                      <Monitor className="h-3.5 w-3.5 text-blue-700" />
+                      <span>
+                        {cloudWorkspace?.ownerId === cloudUser.uid
+                          ? 'Manage Section Logins'
+                          : 'Cloud Settings'}
+                      </span>
+                    </button>
+                  </div>
 
                   <button
                     type="button"
