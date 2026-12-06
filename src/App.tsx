@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
+  Bell,
   Check,
   CheckCircle2,
   ClipboardList,
@@ -34,6 +35,7 @@ import {
 import {
   ChangeRequestProposedNote,
   ChangeRequestSpec,
+  ChangeRequestStatus,
   ChangeRequestType,
   DefectNote,
   PartSpec,
@@ -50,6 +52,7 @@ import { ValidationCatalogView } from './components/ValidationCatalogView';
 import { CloudUserInfo, SettingsView } from './components/SettingsView';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { GitHubView } from './components/GitHubView';
+import { RequestNotificationsPanel } from './components/RequestNotificationsPanel';
 import { useIsAIStudio } from './hooks/useIsAIStudio';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { isLineEnabledForSection, sectionsOverlap } from './utils/validation';
@@ -134,6 +137,7 @@ const STORAGE_KEYS = {
   nextSerial: 'royal_fan_qc_next_serial_v1',
   workspaceId: 'royal_fan_qc_db_workspace_id_v1',
   cachedSession: 'royal_fan_qc_cached_session_v1',
+  seenRequestNotifs: 'royal_fan_qc_seen_req_notifs_v1',
 };
 
 interface CachedCloudSession {
@@ -260,6 +264,52 @@ export interface AppToast {
   message?: string;
 }
 
+function playRequestNotificationChime(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const playTone = (freq: number, start: number, duration: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.exponentialRampToValueAtTime(0.08, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + duration);
+    };
+    playTone(660, now, 0.14);
+    playTone(880, now + 0.12, 0.18);
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 600);
+  } catch {
+    // Ignore Web Audio autoplay/device restrictions
+  }
+}
+
+function triggerBrowserRequestNotification(title: string, body: string): void {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  try {
+    const n = new Notification(title, {
+      body,
+      icon: '/pwa-192x192.png',
+      tag: 'royal-fan-qc-request',
+    });
+    window.setTimeout(() => n.close(), 6500);
+  } catch {
+    // Ignore browser notification errors in restricted iframes
+  }
+}
+
 export function App() {
   const isAIStudio = useIsAIStudio();
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('dashboard');
@@ -350,6 +400,10 @@ export function App() {
   const [modalCloudError, setModalCloudError] = useState<string | null>(null);
   const [copiedModalId, setCopiedModalId] = useState<'ws' | 'uid' | null>(null);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
+  const [showRequestNotifications, setShowRequestNotifications] = useState(false);
+  const [acknowledgedRequestKeys, setAcknowledgedRequestKeys] = useState<string[]>(() =>
+    loadStored<string[]>(STORAGE_KEYS.seenRequestNotifs, [])
+  );
 
   const cloudUnsubRef = useRef<(() => void) | null>(null);
   const sectionLockRef = useRef<string | null>(null);
@@ -358,10 +412,16 @@ export function App() {
   const cloudUserRef = useRef<CloudUserInfo | null>(cloudUser);
   const cloudWorkspaceRef = useRef<CloudWorkspaceDoc | null>(cloudWorkspace);
   const usingOfflineSessionCacheRef = useRef(false);
+  const seenRequestStatusRef = useRef<Map<string, ChangeRequestStatus>>(new Map());
+  const requestsBaselineReadyRef = useRef<boolean>(false);
+  const notifyRef = useRef(notify);
+  const notesRef = useRef(notes);
 
   offlineQueueRef.current = offlineQueue;
   cloudUserRef.current = cloudUser;
   cloudWorkspaceRef.current = cloudWorkspace;
+  notifyRef.current = notify;
+  notesRef.current = notes;
 
   useEffect(() => {
     saveOfflineQueue(offlineQueue);
@@ -578,6 +638,8 @@ export function App() {
   ) => {
     cloudUnsubRef.current?.();
     sectionLockRef.current = lockedSectionName;
+    requestsBaselineReadyRef.current = false;
+    seenRequestStatusRef.current = new Map();
     setCloudWorkspace(ws);
     cloudUnsubRef.current = subscribeToWorkspaceBundle(
       ws.workspaceId,
@@ -615,8 +677,77 @@ export function App() {
         onSnapshots: (list) =>
           setSnapshots(mergeSnapshotsWithOfflineQueue(list, offlineQueueRef.current)),
         onSectionAccounts: (list) => setSectionAccounts(list),
-        onChangeRequests: (list) =>
-          setChangeRequests(mergeChangeRequestsWithOfflineQueue(list, offlineQueueRef.current)),
+        onChangeRequests: (list) => {
+          const merged = mergeChangeRequestsWithOfflineQueue(list, offlineQueueRef.current);
+          if (!requestsBaselineReadyRef.current) {
+            const baseline = new Map<string, ChangeRequestStatus>();
+            merged.forEach((r) => baseline.set(r.id, r.status));
+            seenRequestStatusRef.current = baseline;
+            requestsBaselineReadyRef.current = true;
+          } else {
+            const prevMap = seenRequestStatusRef.current;
+            const currentNotes = notesRef.current;
+            const lockedSec = sectionLockRef.current?.trim().toLowerCase() || '';
+
+            if (!lockedSec) {
+              // Admin: alert on newly submitted pending user requests from other users
+              const incomingPending = merged.filter(
+                (r) =>
+                  r.status === 'pending' &&
+                  !prevMap.has(r.id) &&
+                  r.requestedByUid !== uid
+              );
+              if (incomingPending.length > 0) {
+                const latest = incomingPending[0];
+                const targetNote = currentNotes.find((n) => n.id === latest.noteId);
+                const serialLabel =
+                  targetNote?.defectCode || latest.proposedNote?.defectCode
+                    ? `#${targetNote?.defectCode || latest.proposedNote?.defectCode}`
+                    : 'entry';
+                const actionLabel = latest.requestType === 'delete' ? 'Delete' : 'Edit';
+                const scopeLabel = latest.sectionName
+                  ? `${latest.requestedByInspector} (${latest.sectionName})`
+                  : latest.requestedByInspector;
+                const msg =
+                  incomingPending.length === 1
+                    ? `${scopeLabel} requested ${actionLabel} on ${serialLabel}.`
+                    : `${incomingPending.length} new floor user requests received (${scopeLabel} · ${actionLabel} ${serialLabel}).`;
+                notifyRef.current('New User Request', msg, 'success');
+                playRequestNotificationChime();
+                triggerBrowserRequestNotification('Royal Fan QC — New User Request', msg);
+              }
+            } else {
+              // Floor/Section User: alert when their pending request is approved or rejected
+              const resolvedMine = merged.filter((r) => {
+                const prevStatus = prevMap.get(r.id);
+                if (prevStatus !== 'pending' || r.status === 'pending') return false;
+                return (
+                  r.requestedByUid === uid ||
+                  r.sectionName.trim().toLowerCase() === lockedSec
+                );
+              });
+              if (resolvedMine.length > 0) {
+                const latest = resolvedMine[0];
+                const targetNote = currentNotes.find((n) => n.id === latest.noteId);
+                const serialLabel =
+                  targetNote?.defectCode || latest.proposedNote?.defectCode
+                    ? `#${targetNote?.defectCode || latest.proposedNote?.defectCode}`
+                    : 'entry';
+                const isApproved = latest.status === 'approved';
+                const title = isApproved ? 'Request Approved' : 'Request Rejected';
+                const msg = `${latest.requestType === 'delete' ? 'Delete' : 'Edit'} request for ${serialLabel} was ${latest.status} by ${latest.reviewedBy || 'Admin'}.`;
+                notifyRef.current(title, msg, isApproved ? 'success' : 'error');
+                playRequestNotificationChime();
+                triggerBrowserRequestNotification(`Royal Fan QC — ${title}`, msg);
+              }
+            }
+
+            const nextMap = new Map<string, ChangeRequestStatus>();
+            merged.forEach((r) => nextMap.set(r.id, r.status));
+            seenRequestStatusRef.current = nextMap;
+          }
+          setChangeRequests(merged);
+        },
         onError: (err) => setCloudFatalError(err),
       },
       { isOwner: !lockedSectionName && ws.ownerId === uid }
@@ -1512,6 +1643,8 @@ export function App() {
       cloudUnsubRef.current?.();
       cloudUnsubRef.current = null;
       sectionLockRef.current = null;
+      requestsBaselineReadyRef.current = false;
+      seenRequestStatusRef.current = new Map();
       clearCachedSession();
       await signOutFirebase();
       setCloudUser(null);
@@ -1519,6 +1652,7 @@ export function App() {
       setUserWorkspaceLink(null);
       setSectionAccounts([]);
       setChangeRequests([]);
+      setShowRequestNotifications(false);
       if (wasSectionUser) {
         setActiveTab('defects');
         setShowCloudModal(true);
@@ -1635,6 +1769,17 @@ export function App() {
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.changeRequests, JSON.stringify(changeRequests));
   }, [changeRequests]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.seenRequestNotifs,
+        JSON.stringify(acknowledgedRequestKeys.slice(-100))
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [acknowledgedRequestKeys]);
 
   useEffect(() => {
     try {
@@ -2477,6 +2622,22 @@ export function App() {
     [changeRequests]
   );
 
+  const unreadNotificationsCount = useMemo(() => {
+    if (!isSectionUser) return pendingApprovalsCount;
+    const ack = new Set(acknowledgedRequestKeys);
+    return visibleChangeRequests.filter(
+      (r) => r.status !== 'pending' && !ack.has(`${r.id}:${r.status}`)
+    ).length;
+  }, [isSectionUser, pendingApprovalsCount, visibleChangeRequests, acknowledgedRequestKeys]);
+
+  const handleMarkRequestNotificationsRead = () => {
+    const keys = visibleChangeRequests
+      .filter((r) => r.status !== 'pending')
+      .map((r) => `${r.id}:${r.status}`);
+    if (keys.length === 0) return;
+    setAcknowledgedRequestKeys((prev) => Array.from(new Set([...prev, ...keys])));
+  };
+
   const totalRejectedQty = useMemo(
     () =>
       visibleNotesForUser
@@ -2579,12 +2740,19 @@ export function App() {
               <ClipboardList className="h-4 w-4 shrink-0" />
               <span>{isSectionUser ? 'Entry' : 'Defect Notes'}</span>
             </span>
-            <span
-              className={`font-mono text-xs tabular-nums ${
-                activeTab === 'defects' ? 'text-blue-100' : 'text-slate-400'
-              }`}
-            >
-              {visibleNotesForUser.length}
+            <span className="flex items-center gap-1.5">
+              {!isSectionUser && pendingApprovalsCount > 0 && (
+                <span className="rounded bg-amber-400 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-950 tabular-nums">
+                  {pendingApprovalsCount} req
+                </span>
+              )}
+              <span
+                className={`font-mono text-xs tabular-nums ${
+                  activeTab === 'defects' ? 'text-blue-100' : 'text-slate-400'
+                }`}
+              >
+                {visibleNotesForUser.length}
+              </span>
             </span>
           </button>
 
@@ -2787,6 +2955,30 @@ export function App() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => {
+                setShowRequestNotifications((prev) => !prev);
+                if (isSectionUser) {
+                  handleMarkRequestNotificationsRead();
+                }
+              }}
+              aria-label={`User Request Notifications${unreadNotificationsCount > 0 ? ` (${unreadNotificationsCount} unread)` : ''}`}
+              className={`relative inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                unreadNotificationsCount > 0
+                  ? 'border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Bell className="h-4 w-4 shrink-0" />
+              <span className="hidden lg:inline">Requests</span>
+              {unreadNotificationsCount > 0 && (
+                <span className="inline-flex min-w-[18px] items-center justify-center rounded bg-[#E9222A] px-1 py-0.5 font-mono text-[10px] font-bold leading-none text-white tabular-nums">
+                  {unreadNotificationsCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               disabled={cloudConnecting}
               onClick={() => setShowCloudModal(true)}
               className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -2874,8 +3066,11 @@ export function App() {
                 notes={visibleNotesForUser}
                 models={models}
                 parts={parts}
+                lines={lines}
+                sections={sections}
                 activeSection={activeSection || userWorkspaceLink?.sectionName || ''}
                 inspectorName={currentInspectorName}
+                pendingApprovalsCount={isSectionUser ? 0 : pendingApprovalsCount}
                 onOpenEntries={() => setActiveTab('defects')}
                 onOpenReports={() => setActiveTab('summary')}
               />
@@ -3044,6 +3239,11 @@ export function App() {
         >
           {activeTab === 'defects' && (
             <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-blue-700" />
+          )}
+          {!isSectionUser && pendingApprovalsCount > 0 && (
+            <span className="absolute top-1 right-2 rounded bg-[#E9222A] px-1 py-0.5 font-mono text-[9px] font-bold leading-none text-white tabular-nums">
+              {pendingApprovalsCount}
+            </span>
           )}
           <ClipboardList className="h-5 w-5" />
           <span className="whitespace-nowrap">{isSectionUser ? 'Entry' : 'Defects'}</span>
@@ -3535,6 +3735,22 @@ export function App() {
           </div>
         </div>
       )}
+
+      {/* USER REQUEST NOTIFICATIONS PANEL */}
+      <RequestNotificationsPanel
+        isOpen={showRequestNotifications}
+        onClose={() => setShowRequestNotifications(false)}
+        isSectionUser={isSectionUser}
+        requests={visibleChangeRequests}
+        notes={visibleNotesForUser}
+        models={models}
+        parts={parts}
+        acknowledgedKeys={acknowledgedRequestKeys}
+        onMarkAllRead={handleMarkRequestNotificationsRead}
+        onOpenDefectLog={() => setActiveTab('defects')}
+        onApproveRequest={handleApproveChangeRequest}
+        onRejectRequest={handleRejectChangeRequest}
+      />
 
       {/* FLOATING TOAST NOTIFICATION */}
       {toast && (
