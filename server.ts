@@ -26,6 +26,26 @@ const EXCLUDED_FILES = new Set([
   '.env.development',
   '.env.production',
   'server.js',
+  'complete_source_code.txt',
+  'bun.lock',
+]);
+
+const TEXT_SOURCE_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.json',
+  '.html',
+  '.css',
+  '.md',
+  '.rules',
+  '.yml',
+  '.yaml',
+  '.svg',
+  '.txt',
 ]);
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MB per file
@@ -188,11 +208,88 @@ function isValidBranchName(value: string): boolean {
   );
 }
 
+function buildSourceBundleText(): {
+  text: string;
+  fileCount: number;
+  lineCount: number;
+} {
+  const rawFiles: { repoPath: string; contentBase64: string }[] = [];
+  collectWorkspaceFiles(WORKSPACE_ROOT, rawFiles);
+
+  const textFiles = rawFiles
+    .filter((f) => {
+      if (f.repoPath === 'firebase-applet-config.json') return false;
+      const ext = path.extname(f.repoPath).toLowerCase();
+      return TEXT_SOURCE_EXTENSIONS.has(ext) || f.repoPath.endsWith('.env.example');
+    })
+    .sort((a, b) => a.repoPath.localeCompare(b.repoPath));
+
+  const sections: string[] = [
+    '================================================================================',
+    'DEFECT NOTE DATABASE — ROYAL FAN INDUSTRY',
+    'COMPLETE SOURCE CODE BUNDLE',
+    '================================================================================',
+    `Total Files: ${textFiles.length}`,
+    `Generated: ${new Date().toISOString()}`,
+    '',
+    'TABLE OF CONTENTS:',
+  ];
+
+  const decodedFiles = textFiles.map((f) => {
+    const content = Buffer.from(f.contentBase64, 'base64').toString('utf8');
+    const lines = content.split('\n').length;
+    return { path: f.repoPath, content, lines };
+  });
+
+  decodedFiles.forEach((f, idx) => {
+    sections.push(`  ${String(idx + 1).padStart(2, '0')}. ${f.path} (${f.lines} lines)`);
+  });
+
+  for (const f of decodedFiles) {
+    sections.push('');
+    sections.push('================================================================================');
+    sections.push(`FILE: ${f.path}`);
+    sections.push('================================================================================');
+    sections.push(f.content.endsWith('\n') ? f.content.slice(0, -1) : f.content);
+  }
+
+  sections.push('');
+  sections.push('================================================================================');
+  sections.push(`END OF COMPLETE SOURCE CODE (${decodedFiles.length} FILES)`);
+  sections.push('================================================================================');
+
+  const text = sections.join('\n') + '\n';
+  return {
+    text,
+    fileCount: decodedFiles.length,
+    lineCount: text.split('\n').length,
+  };
+}
+
 async function createServer() {
   const app = express();
   const httpServer = http.createServer(app);
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
+
+  // 0. Download complete source code bundle (.txt)
+  app.get('/api/source/download', (req: Request, res: Response) => {
+    try {
+      const { text, fileCount, lineCount } = buildSourceBundleText();
+      const inline = req.query.inline === '1';
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `${inline ? 'inline' : 'attachment'}; filename="Defect-Note-Database-Complete-Source.txt"`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Source-Files-Count', String(fileCount));
+      res.setHeader('X-Source-Lines-Count', String(lineCount));
+      res.send(text);
+    } catch {
+      res.status(500).json({ error: 'Unable to generate source code bundle.' });
+    }
+  });
 
   // 1. GitHub connection status & repositories
   app.get('/api/github/status', async (req: Request, res: Response) => {

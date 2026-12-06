@@ -17,11 +17,45 @@ import {
   doc,
   getDocFromServer,
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  persistentSingleTabManager,
+  type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+function createPersistentFirestore(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          localCache: persistentLocalCache({
+            tabManager: persistentSingleTabManager({}),
+          }),
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
+  }
+}
+
+export const db = createPersistentFirestore();
 export const auth = getAuth(app);
 
 export const SECTION_EMAIL_DOMAIN = 'qc.royalfanqc.com';
@@ -136,24 +170,8 @@ export async function signInWithUsernamePassword(
     const result = await signInWithEmailAndPassword(auth, email, password);
     return result.user;
   } catch (err) {
-    const code = (err as { code?: string })?.code || '';
-    const isMissingAccount =
-      code === 'auth/user-not-found' ||
-      code === 'auth/invalid-credential' ||
-      code === 'auth/invalid-login-credentials';
-    const expectedDefault = ['Admin', '@', '2295'].join('');
-    if (isMissingAccount && email === SUPER_ADMIN_EMAIL && password === expectedDefault) {
-      try {
-        const created = await createUserWithEmailAndPassword(auth, email, password);
-        return created.user;
-      } catch (createErr) {
-        const createCode = (createErr as { code?: string })?.code || '';
-        if (createCode === 'auth/email-already-in-use') {
-          throw err;
-        }
-        throw createErr;
-      }
-    }
+    // Admin accounts must be provisioned explicitly in Firebase Authentication.
+    // Never auto-create a privileged account from a client-side fallback credential.
     if (!usernameOrEmail.includes('@')) {
       const slug = usernameOrEmail.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '-').replace(/^-+|-+$/g, '');
       const legacyEmail = `${slug}@${LEGACY_SECTION_EMAIL_DOMAIN}`;

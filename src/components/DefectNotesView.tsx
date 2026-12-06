@@ -98,7 +98,6 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   onRejectChangeRequest,
   onNotify,
 }) => {
-  const [defectCode, setDefectCode] = useState<string>(nextDefectCode);
   const [inspectionDate, setInspectionDate] = useState<string>(
     new Date().toISOString().slice(0, 10)
   );
@@ -111,9 +110,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   const [dispositionReason, setDispositionReason] = useState<string>('');
   const [responsibleSection, setResponsibleSection] = useState<string>('');
 
-  useEffect(() => {
-    setDefectCode(nextDefectCode);
-  }, [nextDefectCode]);
+  const autoDefectCode = nextDefectCode.trim();
 
   const [showAllPartsForTest, setShowAllPartsForTest] = useState(false);
   const [showInactiveLinesForTest, setShowInactiveLinesForTest] = useState(false);
@@ -121,8 +118,15 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   const [submittedAttempt, setSubmittedAttempt] = useState(false);
   const [saveBanner, setSaveBanner] = useState<string | null>(null);
 
-  // Mobile switcher
-  const [mobileMode, setMobileMode] = useState<'entry' | 'log'>('entry');
+  // Mobile switcher (floor users only)
+  const [mobileMode, setMobileMode] = useState<'entry' | 'log'>(() =>
+    isSectionLocked ? 'entry' : 'log'
+  );
+  useEffect(() => {
+    if (!isSectionLocked && mobileMode === 'entry') {
+      setMobileMode('log');
+    }
+  }, [isSectionLocked, mobileMode]);
 
   // Filter state for Defect Ledger
   const [searchQuery, setSearchQuery] = useState('');
@@ -283,7 +287,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   const isLineEnabled = security.lineEnabled !== false;
 
   const draft: DefectEntryDraft = {
-    defectCode,
+    defectCode: autoDefectCode,
     inspectionDate,
     ...(effectiveEntrySection ? { entrySection: effectiveEntrySection } : {}),
     ...(isLineEnabled ? { line } : {}),
@@ -335,7 +339,6 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   const todayIso = new Date().toISOString().slice(0, 10);
 
   const handleResetForm = () => {
-    setDefectCode(nextDefectCode);
     setInspectionDate(new Date().toISOString().slice(0, 10));
     setLine('');
     setModelId('');
@@ -492,6 +495,14 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isSectionLocked) {
+      onNotify?.(
+        'Entry Restricted',
+        'Super Admin and Main Office Cloud cannot enter defect notes. Entry is only for Floor Users.',
+        'error'
+      );
+      return;
+    }
     setSubmittedAttempt(true);
     if (!validation.isValid) {
       onNotify?.(
@@ -504,9 +515,9 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
 
     const savedModelName = selectedModel?.name ?? '';
     const savedPartName = selectedPart?.name ?? '';
-    const normalizedCode = defectCode.trim();
+    const normalizedCode = autoDefectCode;
     const newNote: DefectNote = {
-      id: `qcn-${Date.now().toString().slice(-6)}`,
+      id: `qcn-${Date.now().toString().slice(-6)}-${Math.random().toString(36).slice(2, 5)}`,
       createdAt: new Date().toISOString(),
       ...(normalizedCode ? { defectCode: normalizedCode } : {}),
       inspectionDate,
@@ -898,7 +909,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
 
   const handleSaveDetail = async () => {
     if (!selectedNote) return;
-    const normalizedEditCode = editDefectCode.trim();
+    const normalizedEditCode = (selectedNote.defectCode ?? editDefectCode).trim();
     const resolvedSectionName = isSectionLocked
       ? activeSection.trim() || editSectionName.trim()
       : editSectionName.trim();
@@ -1046,7 +1057,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     const issue = fieldIssueMap.get(field);
     if (!issue) return null;
     const isEmptyUnentered =
-      (field === 'defectCode' && !defectCode.trim()) ||
+      (field === 'defectCode' && !autoDefectCode) ||
       (field === 'line' && !line.trim()) ||
       (field === 'modelId' && !modelId) ||
       (field === 'partId' && !partId) ||
@@ -1287,31 +1298,33 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Mobile switcher */}
-      <div className="flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1 xl:hidden">
-        <button
-          type="button"
-          onClick={() => setMobileMode('entry')}
-          className={`flex-1 min-h-[44px] rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-            mobileMode === 'entry'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          New Entry
-        </button>
-        <button
-          type="button"
-          onClick={() => setMobileMode('log')}
-          className={`flex-1 min-h-[44px] rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-            mobileMode === 'log'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          QC Ledger ({filteredNotes.length})
-        </button>
-      </div>
+      {/* Mobile switcher (floor users only) */}
+      {isSectionLocked && (
+        <div className="flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1 xl:hidden">
+          <button
+            type="button"
+            onClick={() => setMobileMode('entry')}
+            className={`flex-1 min-h-[44px] rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+              mobileMode === 'entry'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            New Entry
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileMode('log')}
+            className={`flex-1 min-h-[44px] rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+              mobileMode === 'log'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            QC Ledger ({filteredNotes.length})
+          </button>
+        </div>
+      )}
 
       {saveBanner && (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
@@ -1329,13 +1342,20 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-[460px_1fr] xl:items-start">
-        {/* LEFT: STREAMLINED 3-STEP ENTRY STUDIO */}
-        <section
-          className={`${
-            mobileMode === 'entry' ? 'block' : 'hidden xl:block'
-          } overflow-hidden rounded-2xl border border-slate-200 bg-white`}
-        >
+      <div
+        className={
+          isSectionLocked
+            ? 'grid grid-cols-1 gap-6 xl:grid-cols-[460px_1fr] xl:items-start'
+            : 'space-y-4'
+        }
+      >
+        {/* LEFT: STREAMLINED 3-STEP ENTRY STUDIO (FLOOR USERS ONLY) */}
+        {isSectionLocked && (
+          <section
+            className={`${
+              mobileMode === 'entry' ? 'block' : 'hidden xl:block'
+            } overflow-hidden rounded-2xl border border-slate-200 bg-white`}
+          >
           {/* Studio Header */}
           <div className="px-5 pt-5 pb-4 sm:px-6">
             <div className="flex items-start justify-between gap-3">
@@ -1432,34 +1452,20 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                       htmlFor="qc-defect-code"
                       className="block text-xs font-semibold text-slate-800"
                     >
-                      Serial # <span className="font-normal text-slate-400">(Opt)</span>
+                      Serial #
                     </label>
-                    {defectCode ? (
-                      <button
-                        type="button"
-                        onClick={() => setDefectCode('')}
-                        className="text-[11px] font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
-                      >
-                        Clear
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setDefectCode(nextDefectCode)}
-                        className="text-[11px] font-semibold text-blue-700 hover:underline cursor-pointer"
-                      >
-                        Auto
-                      </button>
-                    )}
+                    <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700">
+                      Auto
+                    </span>
                   </div>
                   <input
                     id="qc-defect-code"
                     type="text"
-                    inputMode="numeric"
-                    value={defectCode}
-                    onChange={(e) => setDefectCode(e.target.value.replace(/\D/g, ''))}
-                    placeholder="Optional"
-                    className="mt-1.5 min-h-[46px] w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2 font-mono text-sm font-semibold tracking-wider text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:bg-white focus:outline-none"
+                    readOnly
+                    aria-readonly="true"
+                    value={`#${autoDefectCode}`}
+                    title="Auto-generated sequential serial number"
+                    className="mt-1.5 min-h-[46px] w-full cursor-default select-all rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-2 font-mono text-sm font-bold tracking-wider text-slate-800 focus:outline-none"
                   />
                   {renderFieldError('defectCode', true)}
                 </div>
@@ -1973,13 +1979,27 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
             </div>
           </form>
         </section>
+        )}
 
-        {/* RIGHT: QC DEFECT NOTES LEDGER */}
+        {/* RIGHT (OR FULL WIDTH): QC DEFECT NOTES LEDGER */}
         <section
           className={`${
-            mobileMode === 'log' ? 'block' : 'hidden xl:block'
+            isSectionLocked && mobileMode === 'entry' ? 'hidden xl:block' : 'block'
           } rounded-2xl border border-slate-200 bg-white`}
         >
+          {!isSectionLocked && (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-blue-100 bg-blue-50/70 px-5 py-3 text-xs text-blue-950 sm:px-6">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 shrink-0 text-blue-700" />
+                <span>
+                  <strong>Main Office Cloud Ledger:</strong> Defect note entry is for floor users only. Showing all live inspection records across factory sections.
+                </span>
+              </div>
+              <span className="rounded-md bg-blue-700 px-2.5 py-0.5 text-[11px] font-semibold text-white">
+                Ledger &amp; Review Mode
+              </span>
+            </div>
+          )}
           <div className="border-b border-slate-200 p-5 sm:p-6">
             <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
               <div>
@@ -2517,19 +2537,20 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
             <div className="mt-4 space-y-3.5 text-sm">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-[150px_1fr]">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700">
-                    Defect Note <span className="font-normal text-slate-400">(Opt)</span>
-                  </label>
+                  <div className="flex items-center justify-between gap-1">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Serial #
+                    </label>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                      Auto
+                    </span>
+                  </div>
                   <input
                     type="text"
-                    inputMode="numeric"
-                    value={editDefectCode}
-                    onChange={(e) => {
-                      setEditDefectCode(e.target.value.replace(/\D/g, ''));
-                      setEditValidationError(null);
-                    }}
-                    placeholder="Optional"
-                    className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm font-semibold tracking-wider text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400"
+                    readOnly
+                    aria-readonly="true"
+                    value={editDefectCode ? `#${editDefectCode}` : 'Auto'}
+                    className="mt-1.5 min-h-[44px] w-full cursor-default rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 font-mono text-sm font-bold tracking-wider text-slate-700 focus:outline-none"
                   />
                 </div>
                 <div>

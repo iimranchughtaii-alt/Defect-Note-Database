@@ -130,8 +130,26 @@ function normalizeMemberUids(memberUids: string[], ownerId: string): string[] {
   return unique;
 }
 
-function isOfflineOrNetworkError(error: unknown): boolean {
+export class OfflineSyncError extends Error {
+  constructor(message = 'Server unreachable; change saved locally for sync.') {
+    super(message);
+    this.name = 'OfflineSyncError';
+  }
+}
+
+export function isOfflineOrNetworkError(error: unknown): boolean {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return true;
+  }
+  const code = ((error as { code?: string })?.code || '').toLowerCase();
+  if (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'aborted' ||
+    code === 'cancelled' ||
+    code === 'internal' ||
+    code === 'unknown'
+  ) {
     return true;
   }
   const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
@@ -139,14 +157,20 @@ function isOfflineOrNetworkError(error: unknown): boolean {
     msg.includes('unavailable') ||
     msg.includes('network') ||
     msg.includes('failed to fetch') ||
-    msg.includes('offline')
+    msg.includes('offline') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('deadline-exceeded') ||
+    msg.includes('err_internet_disconnected') ||
+    msg.includes('could not reach cloud firestore')
   );
 }
 
-function assertNotPermissionError(error: unknown, op: OperationType, path: string): void {
-  if (!isOfflineOrNetworkError(error)) {
-    handleFirestoreError(error, op, path);
+function assertNotPermissionError(error: unknown, op: OperationType, path: string): never {
+  if (isOfflineOrNetworkError(error)) {
+    throw new OfflineSyncError();
   }
+  handleFirestoreError(error, op, path);
 }
 
 export async function ensureUserWorkspace(
@@ -428,54 +452,72 @@ export async function ensureUserWorkspace(
   };
 }
 
-export async function verifyWorkspaceMembership(
+export type VerifyWorkspaceMembershipResult =
+  | { status: 'ok'; workspace: CloudWorkspaceDoc }
+  | { status: 'denied' }
+  | { status: 'offline' };
+
+export async function verifyWorkspaceMembershipDetailed(
   workspaceId: string,
   currentUid: string
-): Promise<CloudWorkspaceDoc | null> {
+): Promise<VerifyWorkspaceMembershipResult> {
   const wsId = sanitizeId(workspaceId, 'ws');
   const wsPath = `workspaces/${wsId}`;
   try {
     const snap = await getDoc(doc(db, 'workspaces', wsId));
-    if (!snap.exists()) return null;
+    if (!snap.exists()) return { status: 'denied' };
     const data = snap.data();
     const members = Array.isArray(data.memberUids) ? data.memberUids.map(String) : [];
     const ownerId = String(data.ownerId || wsId);
     if (ownerId !== currentUid && !members.includes(currentUid)) {
-      return null;
+      return { status: 'denied' };
     }
     return {
-      workspaceId: wsId,
-      ownerId,
-      name: String(data.name || 'Defect Note Database'),
-      activeSection: String(data.activeSection || ''),
-      nextSerial: Number.isInteger(data.nextSerial) ? data.nextSerial : 1,
-      memberUids: normalizeMemberUids(members, ownerId),
-      security: {
-        lineEnabled: data.lineEnabled !== false,
-        pinEnabled: data.pinEnabled !== false,
-        editDeletePin: /^\d{4}$/.test(String(data.editDeletePin || ''))
-          ? String(data.editDeletePin)
-          : '1234',
-        validationLockEnabled: data.validationLockEnabled !== false,
-        settingsLockEnabled: data.settingsLockEnabled !== false,
-        settingsPassword: String(data.settingsPassword || '1234'),
-        validationPassword: String(data.settingsPassword || '1234'),
-        sectionLockEnabled: false,
-        sectionPassword: String(data.settingsPassword || '1234'),
+      status: 'ok',
+      workspace: {
+        workspaceId: wsId,
+        ownerId,
+        name: String(data.name || 'Defect Note Database'),
+        activeSection: String(data.activeSection || ''),
+        nextSerial: Number.isInteger(data.nextSerial) ? data.nextSerial : 1,
+        memberUids: normalizeMemberUids(members, ownerId),
+        security: {
+          lineEnabled: data.lineEnabled !== false,
+          pinEnabled: data.pinEnabled !== false,
+          editDeletePin: /^\d{4}$/.test(String(data.editDeletePin || ''))
+            ? String(data.editDeletePin)
+            : '1234',
+          validationLockEnabled: data.validationLockEnabled !== false,
+          settingsLockEnabled: data.settingsLockEnabled !== false,
+          settingsPassword: String(data.settingsPassword || '1234'),
+          validationPassword: String(data.settingsPassword || '1234'),
+          sectionLockEnabled: false,
+          sectionPassword: String(data.settingsPassword || '1234'),
+        },
       },
     };
   } catch (error) {
+    if (isOfflineOrNetworkError(error)) {
+      return { status: 'offline' };
+    }
     const code = (error as { code?: string })?.code || '';
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
     if (
-      isOfflineOrNetworkError(error) ||
       code === 'permission-denied' ||
       msg.includes('missing or insufficient permissions')
     ) {
-      return null;
+      return { status: 'denied' };
     }
     handleFirestoreError(error, OperationType.GET, wsPath);
   }
+}
+
+export async function verifyWorkspaceMembership(
+  workspaceId: string,
+  currentUid: string
+): Promise<CloudWorkspaceDoc | null> {
+  const res = await verifyWorkspaceMembershipDetailed(workspaceId, currentUid);
+  return res.status === 'ok' ? res.workspace : null;
 }
 
 export function subscribeToWorkspaceBundle(
@@ -923,8 +965,14 @@ export async function saveModelToCloud(
   const ref = doc(db, 'workspaces', ws.workspaceId, 'models', id);
   const sectionNames = normalizeSectionNamesList(model.sectionNames);
   try {
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
+    let existingExists = false;
+    try {
+      const existing = await getDoc(ref);
+      existingExists = existing.exists();
+    } catch (readErr) {
+      if (!isOfflineOrNetworkError(readErr)) throw readErr;
+    }
+    if (existingExists) {
       await updateDoc(ref, {
         name: clampString(model.name, 120) || 'Unnamed Model',
         status: model.status === 'Discontinued' ? 'Discontinued' : 'Active',
@@ -975,8 +1023,14 @@ export async function savePartToCloud(
     .slice(0, 200);
   const sectionNames = normalizeSectionNamesList(part.sectionNames);
   try {
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
+    let existingExists = false;
+    try {
+      const existing = await getDoc(ref);
+      existingExists = existing.exists();
+    } catch (readErr) {
+      if (!isOfflineOrNetworkError(readErr)) throw readErr;
+    }
+    if (existingExists) {
       await updateDoc(ref, {
         name: clampString(part.name, 120) || 'Unnamed Part',
         compatibleModelIds: compat,
@@ -1028,8 +1082,14 @@ export async function saveSectionToCloud(
   const ref = doc(db, 'workspaces', ws.workspaceId, 'sections', id);
   const sectionNames = normalizeSectionNamesList(section.sectionNames);
   try {
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
+    let existingExists = false;
+    try {
+      const existing = await getDoc(ref);
+      existingExists = existing.exists();
+    } catch (readErr) {
+      if (!isOfflineOrNetworkError(readErr)) throw readErr;
+    }
+    if (existingExists) {
       await updateDoc(ref, {
         name: clampString(section.name, 120) || 'Section',
         sectionNames,
@@ -1077,8 +1137,14 @@ export async function saveLineToCloud(
   const ref = doc(db, 'workspaces', ws.workspaceId, 'lines', id);
   const sectionNames = normalizeSectionNamesList(line.sectionNames);
   try {
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
+    let existingExists = false;
+    try {
+      const existing = await getDoc(ref);
+      existingExists = existing.exists();
+    } catch (readErr) {
+      if (!isOfflineOrNetworkError(readErr)) throw readErr;
+    }
+    if (existingExists) {
       await updateDoc(ref, {
         name: clampString(line.name, 80) || 'AC Line',
         sectionNames,
@@ -1379,26 +1445,41 @@ export async function updateWorkspaceMembersInCloud(
   }
 }
 
-export async function getUserWorkspaceLink(uid: string): Promise<UserWorkspaceLink | null> {
+export type GetUserWorkspaceLinkResult =
+  | { status: 'ok'; link: UserWorkspaceLink }
+  | { status: 'not-found' }
+  | { status: 'offline' };
+
+export async function getUserWorkspaceLinkDetailed(
+  uid: string
+): Promise<GetUserWorkspaceLinkResult> {
   const cleanUid = sanitizeId(uid, 'uid');
   const path = `userWorkspaces/${cleanUid}`;
   try {
     const snap = await getDoc(doc(db, 'userWorkspaces', cleanUid));
-    if (!snap.exists()) return null;
+    if (!snap.exists()) return { status: 'not-found' };
     const x = snap.data();
     const inspectorName = clampString(x.inspectorName ?? '', 120);
     return {
-      uid: String(x.uid || cleanUid),
-      workspaceId: String(x.workspaceId || ''),
-      username: String(x.username || ''),
-      sectionName: String(x.sectionName || ''),
-      ...(inspectorName ? { inspectorName } : {}),
-      role: x.role === 'section' ? 'section' : 'owner',
+      status: 'ok',
+      link: {
+        uid: String(x.uid || cleanUid),
+        workspaceId: String(x.workspaceId || ''),
+        username: String(x.username || ''),
+        sectionName: String(x.sectionName || ''),
+        ...(inspectorName ? { inspectorName } : {}),
+        role: x.role === 'section' ? 'section' : 'owner',
+      },
     };
   } catch (error) {
-    if (isOfflineOrNetworkError(error)) return null;
+    if (isOfflineOrNetworkError(error)) return { status: 'offline' };
     handleFirestoreError(error, OperationType.GET, path);
   }
+}
+
+export async function getUserWorkspaceLink(uid: string): Promise<UserWorkspaceLink | null> {
+  const res = await getUserWorkspaceLinkDetailed(uid);
+  return res.status === 'ok' ? res.link : null;
 }
 
 export async function upsertOwnerWorkspaceLink(
@@ -1412,26 +1493,38 @@ export async function upsertOwnerWorkspaceLink(
   const path = `userWorkspaces/${cleanUid}`;
   try {
     const ref = doc(db, 'userWorkspaces', cleanUid);
-    const existing = await getDoc(ref);
+    let existingExists = false;
+    let existingSectionName = '';
+    try {
+      const existing = await getDoc(ref);
+      existingExists = existing.exists();
+      existingSectionName = clampString(existing.data()?.sectionName ?? '', 120);
+    } catch (readErr) {
+      if (!isOfflineOrNetworkError(readErr)) throw readErr;
+    }
     const cleanUser = clampString(username, 80) || 'office-admin';
     const cleanInspector = clampString(inspectorName ?? '', 120);
-    if (existing.exists()) {
+    if (existingExists) {
       await updateDoc(ref, {
         username: cleanUser,
-        sectionName: clampString(existing.data()?.sectionName ?? '', 120),
+        sectionName: existingSectionName,
         ...(cleanInspector ? { inspectorName: cleanInspector } : {}),
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(ref, {
-        uid: cleanUid,
-        workspaceId: cleanWsId,
-        username: cleanUser,
-        sectionName: '',
-        ...(cleanInspector ? { inspectorName: cleanInspector } : {}),
-        role: 'owner',
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(
+        ref,
+        {
+          uid: cleanUid,
+          workspaceId: cleanWsId,
+          username: cleanUser,
+          sectionName: '',
+          ...(cleanInspector ? { inspectorName: cleanInspector } : {}),
+          role: 'owner',
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
     }
   } catch (error) {
     assertNotPermissionError(error, OperationType.WRITE, path);

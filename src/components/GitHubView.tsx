@@ -3,9 +3,11 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   FolderGit2,
   GitBranch,
   KeyRound,
@@ -131,6 +133,8 @@ export const GitHubView: React.FC = () => {
   const [pushing, setPushing] = useState(false);
   const [pushResult, setPushResult] = useState<PushResult | null>(null);
   const [copiedWorkflow, setCopiedWorkflow] = useState(false);
+  const [copyingSource, setCopyingSource] = useState(false);
+  const [copiedSource, setCopiedSource] = useState(false);
 
   const fetchStatus = useCallback(async () => {
     setLoadingStatus(true);
@@ -294,6 +298,25 @@ export const GitHubView: React.FC = () => {
     }
   };
 
+  const handleCopyCompleteSource = async () => {
+    setCopyingSource(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/source/download', { cache: 'no-store' });
+      if (!res.ok) {
+        throw new Error('Failed to load source text.');
+      }
+      const text = await res.text();
+      await navigator.clipboard.writeText(text);
+      setCopiedSource(true);
+      window.setTimeout(() => setCopiedSource(false), 2500);
+    } catch {
+      setErrorMsg('Unable to copy full source text automatically. Use Download .TXT link instead.');
+    } finally {
+      setCopyingSource(false);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-2xl space-y-4">
       {/* Header Bar */}
@@ -359,6 +382,61 @@ export const GitHubView: React.FC = () => {
           >
             Workflow YAML
           </button>
+        </div>
+      </div>
+
+      {/* Complete Source Code (.txt) Direct Download Card */}
+      <div className="rounded-2xl border border-blue-200 bg-blue-50/70 p-4 sm:p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+              <FileText className="h-4 w-4 shrink-0 text-blue-700" />
+              <span>Complete Source Code (.txt)</span>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-600">
+              Download all app source files, Firebase sync, rules &amp; config in a single text file.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <a
+              href="/api/source/download"
+              download="Defect-Note-Database-Complete-Source.txt"
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
+            >
+              <Download className="h-4 w-4 shrink-0" />
+              <span>Download .TXT</span>
+            </a>
+
+            <a
+              href="/api/source/download?inline=1"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-blue-200 bg-white px-3.5 py-2 text-xs font-semibold text-blue-900 hover:bg-blue-100/60 whitespace-nowrap"
+            >
+              <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+              <span>Open Text</span>
+            </a>
+
+            <button
+              type="button"
+              disabled={copyingSource}
+              onClick={() => void handleCopyCompleteSource()}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              {copiedSource ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-700" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>{copyingSource ? 'Copying...' : 'Copy Text'}</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
 

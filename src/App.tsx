@@ -14,6 +14,7 @@ import {
   Link2,
   LogIn,
   LogOut,
+  LayoutDashboard,
   Mail,
   Monitor,
   RotateCcw,
@@ -43,13 +44,26 @@ import {
   SecuritySettings,
 } from './types/qc';
 import { DefectNotesView } from './components/DefectNotesView';
+import { DashboardView } from './components/DashboardView';
 import { SummaryView } from './components/SummaryView';
 import { ValidationCatalogView } from './components/ValidationCatalogView';
 import { CloudUserInfo, SettingsView } from './components/SettingsView';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { GitHubView } from './components/GitHubView';
 import { useIsAIStudio } from './hooks/useIsAIStudio';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { isLineEnabledForSection, sectionsOverlap } from './utils/validation';
+import {
+  OfflineQueueItem,
+  enqueueOfflineQueueItem,
+  loadOfflineQueue,
+  makeOfflineQueueId,
+  mergeCatalogWithOfflineQueue,
+  mergeChangeRequestsWithOfflineQueue,
+  mergeNotesWithOfflineQueue,
+  mergeSnapshotsWithOfflineQueue,
+  saveOfflineQueue,
+} from './utils/offlineQueue';
 import {
   FIREBASE_AUTH_CONSOLE_URL,
   SECTION_EMAIL_DOMAIN,
@@ -69,6 +83,7 @@ import {
 } from './firebase';
 import {
   CloudWorkspaceDoc,
+  OfflineSyncError,
   SectionAccountSpec,
   UserWorkspaceLink,
   addDefectNoteToCloud,
@@ -83,7 +98,8 @@ import {
   deleteSectionFromCloud,
   deleteSnapshotFromCloud,
   ensureUserWorkspace,
-  getUserWorkspaceLink,
+  getUserWorkspaceLinkDetailed,
+  isOfflineOrNetworkError,
   saveLineToCloud,
   saveModelToCloud,
   savePartToCloud,
@@ -100,9 +116,10 @@ import {
   updateWorkspaceSecurityInCloud,
   upsertOwnerWorkspaceLink,
   verifyWorkspaceMembership,
+  verifyWorkspaceMembershipDetailed,
 } from './services/qcCloudSync';
 
-type WorkspaceTab = 'defects' | 'summary' | 'validation' | 'settings' | 'github';
+type WorkspaceTab = 'dashboard' | 'defects' | 'summary' | 'validation' | 'settings' | 'github';
 
 const STORAGE_KEYS = {
   models: 'linespec_qc_models_v7',
@@ -116,7 +133,43 @@ const STORAGE_KEYS = {
   security: 'royal_fan_qc_security_v1',
   nextSerial: 'royal_fan_qc_next_serial_v1',
   workspaceId: 'royal_fan_qc_db_workspace_id_v1',
+  cachedSession: 'royal_fan_qc_cached_session_v1',
 };
+
+interface CachedCloudSession {
+  uid: string;
+  workspace: CloudWorkspaceDoc;
+  userWorkspaceLink: UserWorkspaceLink | null;
+  savedAt: string;
+}
+
+function loadCachedSession(uid: string): CachedCloudSession | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.cachedSession);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedCloudSession;
+    if (!parsed || parsed.uid !== uid || !parsed.workspace?.workspaceId) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedSession(session: CachedCloudSession): void {
+  try {
+    localStorage.setItem(STORAGE_KEYS.cachedSession, JSON.stringify(session));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function clearCachedSession(): void {
+  try {
+    localStorage.removeItem(STORAGE_KEYS.cachedSession);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 const DEFAULT_SECURITY: SecuritySettings = {
   pinEnabled: true,
@@ -145,24 +198,29 @@ function formatDefectCode(num: number): string {
   return String(safe).padStart(4, '0');
 }
 
+function computeNextAutoSerial(existingNotes: DefectNote[], currentNextSerial: number): number {
+  let maxExisting = 0;
+  for (const n of existingNotes) {
+    if (n.defectCode && /^\d+$/.test(n.defectCode.trim())) {
+      maxExisting = Math.max(maxExisting, parseInt(n.defectCode.trim(), 10));
+    }
+  }
+  const base = Number.isFinite(currentNextSerial) && currentNextSerial >= 1 ? Math.floor(currentNextSerial) : 1;
+  return Math.max(base, maxExisting + 1);
+}
+
 function loadInitialNotes(): DefectNote[] {
   return loadStored<DefectNote[]>(STORAGE_KEYS.notes, INITIAL_DEFECT_NOTES);
 }
 
 function loadInitialNextSerial(existingNotes: DefectNote[]): number {
-  let maxExisting = 0;
-  for (const n of existingNotes) {
-    if (n.defectCode && /^\d+$/.test(n.defectCode)) {
-      maxExisting = Math.max(maxExisting, parseInt(n.defectCode, 10));
-    }
-  }
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.nextSerial);
     const parsed = raw ? parseInt(raw, 10) : 1;
     const base = Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
-    return Math.max(base, maxExisting + 1);
+    return computeNextAutoSerial(existingNotes, base);
   } catch {
-    return Math.max(1, maxExisting + 1);
+    return computeNextAutoSerial(existingNotes, 1);
   }
 }
 
@@ -204,7 +262,7 @@ export interface AppToast {
 
 export function App() {
   const isAIStudio = useIsAIStudio();
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('defects');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('dashboard');
   const [showDevInfo, setShowDevInfo] = useState(false);
   const [toast, setToast] = useState<AppToast | null>(null);
 
@@ -280,6 +338,9 @@ export function App() {
   );
   const [cloudConnecting, setCloudConnecting] = useState(false);
   const [cloudFatalError, setCloudFatalError] = useState<Error | null>(null);
+  const isOnline = useOnlineStatus();
+  const [offlineQueue, setOfflineQueue] = useState<OfflineQueueItem[]>(() => loadOfflineQueue());
+  const [isSyncingQueue, setIsSyncingQueue] = useState(false);
   const [showCloudModal, setShowCloudModal] = useState(false);
   const [modalUsername, setModalUsername] = useState('');
   const [modalPassword, setModalPassword] = useState('');
@@ -292,6 +353,20 @@ export function App() {
 
   const cloudUnsubRef = useRef<(() => void) | null>(null);
   const sectionLockRef = useRef<string | null>(null);
+  const offlineQueueRef = useRef<OfflineQueueItem[]>(offlineQueue);
+  const isSyncingQueueRef = useRef(false);
+  const cloudUserRef = useRef<CloudUserInfo | null>(cloudUser);
+  const cloudWorkspaceRef = useRef<CloudWorkspaceDoc | null>(cloudWorkspace);
+  const usingOfflineSessionCacheRef = useRef(false);
+
+  offlineQueueRef.current = offlineQueue;
+  cloudUserRef.current = cloudUser;
+  cloudWorkspaceRef.current = cloudWorkspace;
+
+  useEffect(() => {
+    saveOfflineQueue(offlineQueue);
+  }, [offlineQueue]);
+
   const latestSeedRef = useRef({
     activeSection,
     nextSerial,
@@ -320,8 +395,173 @@ export function App() {
     throw cloudFatalError;
   }
 
+  const withServerTimeout = async <T,>(promise: Promise<T>, timeoutMs = 6000): Promise<T> => {
+    return Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        window.setTimeout(() => {
+          reject(new OfflineSyncError('Server did not respond in time; saved locally for sync.'));
+        }, timeoutMs);
+      }),
+    ]);
+  };
+
+  const executeOfflineQueueItem = async (
+    ws: CloudWorkspaceDoc,
+    uid: string,
+    item: OfflineQueueItem
+  ): Promise<void> => {
+    switch (item.type) {
+      case 'addNote':
+        await addDefectNoteToCloud(ws, uid, item.note, item.nextSerialAfter);
+        return;
+      case 'updateNote':
+        await updateDefectNoteInCloud(ws, item.noteId, item.note);
+        return;
+      case 'deleteNote':
+        await deleteDefectNoteFromCloud(ws, item.noteId);
+        return;
+      case 'deleteNotes':
+        await deleteDefectNotesBatchFromCloud(ws, item.noteIds);
+        return;
+      case 'saveSnapshot':
+        await saveSnapshotToCloud(ws, uid, item.snapshot);
+        return;
+      case 'deleteSnapshot':
+        await deleteSnapshotFromCloud(ws, item.snapshotId);
+        return;
+      case 'createChangeRequest':
+        await createChangeRequestInCloud(ws, uid, item.request);
+        return;
+      case 'updateChangeRequestStatus':
+        await updateChangeRequestStatusInCloud(
+          ws,
+          item.reviewerLabel,
+          item.requestId,
+          item.status,
+          item.reviewNote
+        );
+        return;
+      case 'saveModel':
+        await saveModelToCloud(ws, uid, item.model);
+        return;
+      case 'deleteModel':
+        await deleteModelFromCloud(ws, item.modelId);
+        return;
+      case 'savePart':
+        await savePartToCloud(ws, uid, item.part);
+        return;
+      case 'deletePart':
+        await deletePartFromCloud(ws, item.partId);
+        return;
+      case 'saveSection':
+        await saveSectionToCloud(ws, uid, item.section);
+        return;
+      case 'deleteSection':
+        await deleteSectionFromCloud(ws, item.sectionId);
+        return;
+      case 'saveLine':
+        await saveLineToCloud(ws, uid, item.line);
+        return;
+      case 'deleteLine':
+        await deleteLineFromCloud(ws, item.lineId);
+        return;
+      case 'updateActiveSection':
+        await updateWorkspaceSectionInCloud(ws, item.activeSection);
+        return;
+      case 'updateSecurity':
+        await updateWorkspaceSecurityInCloud(ws, item.security);
+        return;
+    }
+  };
+
+  const flushOfflineQueue = async (silent = false): Promise<void> => {
+    const user = cloudUserRef.current;
+    const ws = cloudWorkspaceRef.current;
+    if (!user || !ws) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (isSyncingQueueRef.current) return;
+    if (offlineQueueRef.current.length === 0) return;
+
+    isSyncingQueueRef.current = true;
+    setIsSyncingQueue(true);
+    let syncedCount = 0;
+
+    try {
+      const snapshotQueue = [...offlineQueueRef.current];
+      for (const item of snapshotQueue) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+        try {
+          await withServerTimeout(executeOfflineQueueItem(ws, user.uid, item), 7000);
+          syncedCount += 1;
+          setOfflineQueue((prev) => {
+            const next = prev.filter((q) => q.id !== item.id);
+            saveOfflineQueue(next);
+            return next;
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.startsWith('{') && msg.includes('"operationType"')) {
+            setCloudFatalError(err instanceof Error ? err : new Error(msg));
+            break;
+          }
+          if (err instanceof OfflineSyncError || isOfflineOrNetworkError(err)) {
+            break;
+          }
+          break;
+        }
+      }
+      if (syncedCount > 0 && !silent) {
+        notify(
+          'Offline Data Synced',
+          `${syncedCount} pending change(s) synced to cloud server.`,
+          'success'
+        );
+      }
+    } finally {
+      isSyncingQueueRef.current = false;
+      setIsSyncingQueue(false);
+    }
+  };
+
+  const enqueueAndSyncMutation = (item: OfflineQueueItem, notifyWhenOffline = false) => {
+    setOfflineQueue((prev) => {
+      const next = enqueueOfflineQueueItem(prev, item);
+      saveOfflineQueue(next);
+      return next;
+    });
+
+    const user = cloudUserRef.current;
+    const ws = cloudWorkspaceRef.current;
+    const online = typeof navigator === 'undefined' ? true : navigator.onLine;
+
+    if (!user || !ws || !online) {
+      if (notifyWhenOffline) {
+        notify('Saved Offline', 'Change saved on this device and queued for sync.', 'success');
+      }
+      return;
+    }
+
+    void withServerTimeout(executeOfflineQueueItem(ws, user.uid, item), 6000)
+      .then(() => {
+        setOfflineQueue((prev) => {
+          const next = prev.filter((q) => q.id !== item.id);
+          saveOfflineQueue(next);
+          return next;
+        });
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith('{') && msg.includes('"operationType"')) {
+          setCloudFatalError(err instanceof Error ? err : new Error(msg));
+        } else if (notifyWhenOffline) {
+          notify('Saved Locally', 'Server unreachable; queued on this device to sync later.', 'success');
+        }
+      });
+  };
+
   const runCloudTask = (task: () => Promise<void>) => {
-    void task().catch((err) => {
+    void withServerTimeout(task(), 6000).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.startsWith('{') && msg.includes('"operationType"')) {
         setCloudFatalError(err instanceof Error ? err : new Error(msg));
@@ -357,18 +597,222 @@ export function App() {
             sectionPassword: nextWs.security.settingsPassword,
           });
         },
-        onModels: (list) => setModels(list),
-        onParts: (list) => setParts(list),
-        onSections: (list) => setSections(list),
-        onLines: (list) => setLines(list),
-        onNotes: (list) => setNotes(list),
-        onSnapshots: (list) => setSnapshots(list),
+        onModels: (list) =>
+          setModels(mergeCatalogWithOfflineQueue({ models: list }, offlineQueueRef.current).models ?? list),
+        onParts: (list) =>
+          setParts(mergeCatalogWithOfflineQueue({ parts: list }, offlineQueueRef.current).parts ?? list),
+        onSections: (list) =>
+          setSections(
+            mergeCatalogWithOfflineQueue({ sections: list }, offlineQueueRef.current).sections ?? list
+          ),
+        onLines: (list) =>
+          setLines(mergeCatalogWithOfflineQueue({ lines: list }, offlineQueueRef.current).lines ?? list),
+        onNotes: (list) => {
+          const merged = mergeNotesWithOfflineQueue(list, offlineQueueRef.current);
+          setNotes(merged);
+          setNextSerial((prev) => computeNextAutoSerial(merged, prev));
+        },
+        onSnapshots: (list) =>
+          setSnapshots(mergeSnapshotsWithOfflineQueue(list, offlineQueueRef.current)),
         onSectionAccounts: (list) => setSectionAccounts(list),
-        onChangeRequests: (list) => setChangeRequests(list),
+        onChangeRequests: (list) =>
+          setChangeRequests(mergeChangeRequestsWithOfflineQueue(list, offlineQueueRef.current)),
         onError: (err) => setCloudFatalError(err),
       },
       { isOwner: !lockedSectionName && ws.ownerId === uid }
     );
+  };
+
+  const initializeCloudSessionForUser = async (
+    firebaseUser: { uid: string; email: string | null; displayName: string | null },
+    isMountedCheck: () => boolean
+  ) => {
+    const cachedSession = loadCachedSession(firebaseUser.uid);
+    const linkRes = await getUserWorkspaceLinkDetailed(firebaseUser.uid);
+    if (!isMountedCheck()) return;
+
+    if (linkRes.status === 'offline') {
+      if (cachedSession) {
+        usingOfflineSessionCacheRef.current = true;
+        setUserWorkspaceLink(cachedSession.userWorkspaceLink);
+        const lockedSec =
+          cachedSession.userWorkspaceLink?.role === 'section'
+            ? cachedSession.userWorkspaceLink.sectionName
+            : null;
+        if (lockedSec) setActiveSection(lockedSec);
+        attachWorkspaceStream(cachedSession.workspace, firebaseUser.uid, lockedSec);
+        return;
+      }
+      usingOfflineSessionCacheRef.current = true;
+      return;
+    }
+
+    const link = linkRes.status === 'ok' ? linkRes.link : null;
+    setUserWorkspaceLink(link);
+
+    if (link?.role === 'section' && link.workspaceId) {
+      const memberRes = await verifyWorkspaceMembershipDetailed(link.workspaceId, firebaseUser.uid);
+      if (!isMountedCheck()) return;
+      if (memberRes.status === 'offline') {
+        usingOfflineSessionCacheRef.current = true;
+        const offlineWs: CloudWorkspaceDoc =
+          cachedSession?.workspace?.workspaceId === link.workspaceId
+            ? cachedSession.workspace
+            : {
+                workspaceId: link.workspaceId,
+                ownerId: link.workspaceId,
+                name: 'Defect Note Database',
+                activeSection: link.sectionName,
+                nextSerial: latestSeedRef.current.nextSerial,
+                memberUids: [link.workspaceId, firebaseUser.uid],
+                security: latestSeedRef.current.security,
+              };
+        setActiveSection(link.sectionName);
+        attachWorkspaceStream(offlineWs, firebaseUser.uid, link.sectionName);
+        return;
+      }
+      if (memberRes.status === 'denied') {
+        clearCachedSession();
+        await signOutFirebase();
+        if (!isMountedCheck()) return;
+        setCloudUser(null);
+        setCloudWorkspace(null);
+        setUserWorkspaceLink(null);
+        setSectionAccounts([]);
+        setChangeRequests([]);
+        sectionLockRef.current = null;
+        notify(
+          'Access Disabled',
+          'This Section login was disabled or removed by Main Office Admin.',
+          'error'
+        );
+        return;
+      }
+      usingOfflineSessionCacheRef.current = false;
+      saveCachedSession({
+        uid: firebaseUser.uid,
+        workspace: memberRes.workspace,
+        userWorkspaceLink: link,
+        savedAt: new Date().toISOString(),
+      });
+      setActiveSection(link.sectionName);
+      attachWorkspaceStream(memberRes.workspace, firebaseUser.uid, link.sectionName);
+      return;
+    }
+
+    if (!link) {
+      const emailLower = (firebaseUser.email || '').trim().toLowerCase();
+      const isProvisionedSectionEmail =
+        (emailLower.endsWith(`@${SECTION_EMAIL_DOMAIN}`) ||
+          emailLower.endsWith(`@${LEGACY_SECTION_EMAIL_DOMAIN}`)) &&
+        emailLower !== SUPER_ADMIN_EMAIL;
+      if (isProvisionedSectionEmail) {
+        const ownRes = await verifyWorkspaceMembershipDetailed(firebaseUser.uid, firebaseUser.uid);
+        if (!isMountedCheck()) return;
+        if (ownRes.status === 'offline') {
+          usingOfflineSessionCacheRef.current = true;
+          if (cachedSession) {
+            setUserWorkspaceLink(cachedSession.userWorkspaceLink);
+            const lockedSec =
+              cachedSession.userWorkspaceLink?.role === 'section'
+                ? cachedSession.userWorkspaceLink.sectionName
+                : null;
+            if (lockedSec) setActiveSection(lockedSec);
+            attachWorkspaceStream(cachedSession.workspace, firebaseUser.uid, lockedSec);
+          }
+          return;
+        }
+        if (ownRes.status === 'denied') {
+          clearCachedSession();
+          await signOutFirebase();
+          if (!isMountedCheck()) return;
+          setCloudUser(null);
+          setCloudWorkspace(null);
+          setUserWorkspaceLink(null);
+          setSectionAccounts([]);
+          setChangeRequests([]);
+          sectionLockRef.current = null;
+          notify(
+            'Access Removed',
+            'This Section User ID was deleted or disabled by Main Office Admin.',
+            'error'
+          );
+          return;
+        }
+      }
+    }
+
+    let targetWsId = '';
+    try {
+      targetWsId = localStorage.getItem(STORAGE_KEYS.workspaceId)?.trim() || '';
+    } catch {
+      targetWsId = '';
+    }
+
+    let activeWs: CloudWorkspaceDoc | null = null;
+    if (targetWsId && targetWsId !== firebaseUser.uid) {
+      const targetRes = await verifyWorkspaceMembershipDetailed(targetWsId, firebaseUser.uid);
+      if (targetRes.status === 'ok') {
+        activeWs = targetRes.workspace;
+      } else if (targetRes.status === 'offline' && cachedSession?.workspace?.workspaceId === targetWsId) {
+        usingOfflineSessionCacheRef.current = true;
+        activeWs = cachedSession.workspace;
+      } else if (targetRes.status === 'denied') {
+        try {
+          localStorage.removeItem(STORAGE_KEYS.workspaceId);
+        } catch {
+          // Ignore storage errors
+        }
+      }
+    }
+
+    if (!activeWs) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false && cachedSession) {
+        usingOfflineSessionCacheRef.current = true;
+        activeWs = cachedSession.workspace;
+      } else {
+        activeWs = await ensureUserWorkspace(firebaseUser.uid, latestSeedRef.current);
+      }
+    }
+
+    if (!isMountedCheck()) return;
+    attachWorkspaceStream(activeWs, firebaseUser.uid, null);
+
+    let ownerLink: UserWorkspaceLink | null = link;
+    if (activeWs.ownerId === firebaseUser.uid) {
+      const ownerLabel = formatUsernameDisplay(
+        firebaseUser.email || firebaseUser.displayName || 'office-admin'
+      );
+      const ownerInspector =
+        ownerLabel.toLowerCase() === SUPER_ADMIN_USERNAME
+          ? 'Super Admin'
+          : firebaseUser.displayName?.trim() || ownerLabel;
+      await upsertOwnerWorkspaceLink(
+        activeWs.workspaceId,
+        firebaseUser.uid,
+        ownerLabel,
+        ownerInspector
+      ).catch(() => {
+        // Offline owner link sync is non-blocking
+      });
+      ownerLink = {
+        uid: firebaseUser.uid,
+        workspaceId: activeWs.workspaceId,
+        username: ownerLabel,
+        sectionName: '',
+        inspectorName: ownerInspector,
+        role: 'owner',
+      };
+      setUserWorkspaceLink(ownerLink);
+    }
+
+    usingOfflineSessionCacheRef.current = typeof navigator !== 'undefined' && navigator.onLine === false;
+    saveCachedSession({
+      uid: firebaseUser.uid,
+      workspace: activeWs,
+      userWorkspaceLink: ownerLink,
+      savedAt: new Date().toISOString(),
+    });
   };
 
   useEffect(() => {
@@ -398,119 +842,24 @@ export function App() {
       setCloudConnecting(true);
 
       try {
-        const link = await getUserWorkspaceLink(firebaseUser.uid);
-        if (!isMounted) return;
-        setUserWorkspaceLink(link);
-
-        if (link?.role === 'section' && link.workspaceId) {
-          const verified = await verifyWorkspaceMembership(link.workspaceId, firebaseUser.uid);
-          if (!isMounted) return;
-          if (!verified) {
-            await signOutFirebase();
-            if (!isMounted) return;
-            setCloudUser(null);
-            setCloudWorkspace(null);
-            setUserWorkspaceLink(null);
-            setSectionAccounts([]);
-            setChangeRequests([]);
-            sectionLockRef.current = null;
-            notify(
-              'Access Disabled',
-              'This Section login was disabled or removed by Main Office Admin.',
-              'error'
-            );
-            return;
-          }
-          setActiveSection(link.sectionName);
-          attachWorkspaceStream(verified, firebaseUser.uid, link.sectionName);
-          return;
-        }
-
-        if (!link) {
-          const emailLower = (firebaseUser.email || '').trim().toLowerCase();
-          const isProvisionedSectionEmail =
-            (emailLower.endsWith(`@${SECTION_EMAIL_DOMAIN}`) ||
-             emailLower.endsWith(`@${LEGACY_SECTION_EMAIL_DOMAIN}`)) &&
-            emailLower !== SUPER_ADMIN_EMAIL;
-          if (isProvisionedSectionEmail) {
-            const ownExistingWs = await verifyWorkspaceMembership(
-              firebaseUser.uid,
-              firebaseUser.uid
-            );
-            if (!isMounted) return;
-            if (!ownExistingWs) {
-              await signOutFirebase();
-              if (!isMounted) return;
-              setCloudUser(null);
-              setCloudWorkspace(null);
-              setUserWorkspaceLink(null);
-              setSectionAccounts([]);
-              setChangeRequests([]);
-              sectionLockRef.current = null;
-              notify(
-                'Access Removed',
-                'This Section User ID was deleted or disabled by Main Office Admin.',
-                'error'
-              );
-              return;
-            }
-          }
-        }
-
-        let targetWsId = '';
-        try {
-          targetWsId = localStorage.getItem(STORAGE_KEYS.workspaceId)?.trim() || '';
-        } catch {
-          targetWsId = '';
-        }
-
-        let activeWs: CloudWorkspaceDoc | null = null;
-        if (targetWsId && targetWsId !== firebaseUser.uid) {
-          activeWs = await verifyWorkspaceMembership(targetWsId, firebaseUser.uid);
-          if (!activeWs) {
-            try {
-              localStorage.removeItem(STORAGE_KEYS.workspaceId);
-            } catch {
-              // Ignore storage errors
-            }
-          }
-        }
-
-        if (!activeWs) {
-          activeWs = await ensureUserWorkspace(firebaseUser.uid, latestSeedRef.current);
-        }
-
-        if (!isMounted) return;
-        attachWorkspaceStream(activeWs, firebaseUser.uid, null);
-
-        if (activeWs.ownerId === firebaseUser.uid) {
-          const ownerLabel = formatUsernameDisplay(
-            firebaseUser.email || firebaseUser.displayName || 'office-admin'
-          );
-          const ownerInspector =
-            ownerLabel.toLowerCase() === SUPER_ADMIN_USERNAME
-              ? 'Super Admin'
-              : firebaseUser.displayName?.trim() || ownerLabel;
-          await upsertOwnerWorkspaceLink(
-            activeWs.workspaceId,
-            firebaseUser.uid,
-            ownerLabel,
-            ownerInspector
-          );
-          setUserWorkspaceLink({
-            uid: firebaseUser.uid,
-            workspaceId: activeWs.workspaceId,
-            username: ownerLabel,
-            sectionName: '',
-            inspectorName: ownerInspector,
-            role: 'owner',
-          });
-        }
+        await initializeCloudSessionForUser(info, () => isMounted);
       } catch (err) {
         if (!isMounted) return;
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.startsWith('{') && msg.includes('"operationType"')) {
           setCloudFatalError(err instanceof Error ? err : new Error(msg));
+        } else if (isOfflineOrNetworkError(err)) {
+          const cachedSession = loadCachedSession(firebaseUser.uid);
+          if (cachedSession) {
+            usingOfflineSessionCacheRef.current = true;
+            setUserWorkspaceLink(cachedSession.userWorkspaceLink);
+            const lockedSec =
+              cachedSession.userWorkspaceLink?.role === 'section'
+                ? cachedSession.userWorkspaceLink.sectionName
+                : null;
+            if (lockedSec) setActiveSection(lockedSec);
+            attachWorkspaceStream(cachedSession.workspace, firebaseUser.uid, lockedSec);
+          }
         }
       } finally {
         if (isMounted) {
@@ -526,6 +875,27 @@ export function App() {
       cloudUnsubRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (!isOnline || !cloudUser) return;
+    let active = true;
+    const reconnectAndFlush = async () => {
+      if (usingOfflineSessionCacheRef.current || !cloudWorkspace) {
+        try {
+          await initializeCloudSessionForUser(cloudUser, () => active);
+        } catch {
+          // Will retry on next reconnect
+        }
+      }
+      if (active && offlineQueueRef.current.length > 0) {
+        await flushOfflineQueue(false);
+      }
+    };
+    void reconnectAndFlush();
+    return () => {
+      active = false;
+    };
+  }, [isOnline, cloudUser?.uid, cloudWorkspace?.workspaceId]);
 
   const handleCloudSignIn = async () => {
     setCloudConnecting(true);
@@ -1105,12 +1475,20 @@ export function App() {
     }
     setCloudConnecting(true);
     try {
+      const deletedIds = new Set<string>();
       for (const acc of accountsToDelete) {
         try {
           await deleteSectionAuthAccount(acc.email || acc.username, acc.accessPassword);
         } catch {}
-        await deleteSectionAccountFromCloud(cloudWorkspace, cloudUser.uid, acc.id);
+        await deleteSectionAccountFromCloud(cloudWorkspace, cloudUser.uid, acc.id, true);
+        deletedIds.add(acc.id);
       }
+      const remainingMembers = cloudWorkspace.memberUids.filter((m) => !deletedIds.has(m));
+      await updateWorkspaceMembersInCloud(
+        { ...cloudWorkspace, memberUids: remainingMembers },
+        cloudUser.uid,
+        remainingMembers
+      );
       setSectionAccounts((prev) =>
         prev.filter((a) => a.id === cloudUser.uid)
       );
@@ -1134,6 +1512,7 @@ export function App() {
       cloudUnsubRef.current?.();
       cloudUnsubRef.current = null;
       sectionLockRef.current = null;
+      clearCachedSession();
       await signOutFirebase();
       setCloudUser(null);
       setCloudWorkspace(null);
@@ -1284,7 +1663,12 @@ export function App() {
     setSecurity(merged);
     if (cloudUser && cloudWorkspace) {
       if (cloudWorkspace.ownerId === cloudUser.uid) {
-        runCloudTask(() => updateWorkspaceSecurityInCloud(cloudWorkspace, merged));
+        enqueueAndSyncMutation({
+          id: makeOfflineQueueId('sec'),
+          createdAt: new Date().toISOString(),
+          type: 'updateSecurity',
+          security: merged,
+        });
       } else {
         notify(
           'Office PC Owner Only',
@@ -1307,7 +1691,12 @@ export function App() {
     setActiveSection(name);
     if (cloudUser && cloudWorkspace) {
       if (cloudWorkspace.ownerId === cloudUser.uid) {
-        runCloudTask(() => updateWorkspaceSectionInCloud(cloudWorkspace, name));
+        enqueueAndSyncMutation({
+          id: makeOfflineQueueId('ws-sec'),
+          createdAt: new Date().toISOString(),
+          type: 'updateActiveSection',
+          activeSection: name,
+        });
       } else {
         notify(
           'Office PC Owner Only',
@@ -1364,10 +1753,21 @@ export function App() {
   }, [userWorkspaceLink, activeSectionAccount, currentUsername, cloudUser, isSectionUser]);
 
   const handleAddNote = (newNote: DefectNote) => {
-    const assignedCode = newNote.defectCode?.trim() || undefined;
-    const enforcedSection = isSectionUser
-      ? activeSection.trim() || userWorkspaceLink?.sectionName?.trim() || newNote.sectionName
-      : newNote.sectionName;
+    if (!isSectionUser) {
+      notify(
+        'Entry Restricted',
+        'Super Admin and Main Office Cloud cannot enter defect notes. Entry is only for Floor Users.',
+        'error'
+      );
+      return;
+    }
+    // Strictly auto-assign sequential serial number (manual override disabled)
+    const assignedNumber = computeNextAutoSerial(notes, nextSerial);
+    const assignedCode = formatDefectCode(assignedNumber);
+    const nextSerialAfter = assignedNumber + 1;
+
+    const enforcedSection =
+      activeSection.trim() || userWorkspaceLink?.sectionName?.trim() || newNote.sectionName;
     const noteWithCode: DefectNote = {
       ...newNote,
       sectionName: enforcedSection,
@@ -1377,21 +1777,15 @@ export function App() {
       ...(cloudUser?.uid ? { enteredByUid: cloudUser.uid } : {}),
     };
     setNotes((prev) => [noteWithCode, ...prev]);
+    setNextSerial(nextSerialAfter);
 
-    let nextSerialAfter: number | undefined;
-    if (assignedCode) {
-      const numericCode = parseInt(assignedCode, 10);
-      if (Number.isFinite(numericCode)) {
-        nextSerialAfter = Math.max(nextSerial + 1, numericCode + 1);
-        setNextSerial((prev) => Math.max(prev + 1, numericCode + 1));
-      }
-    }
-
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(() =>
-        addDefectNoteToCloud(cloudWorkspace, cloudUser.uid, noteWithCode, nextSerialAfter)
-      );
-    }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('add-note'),
+      createdAt: new Date().toISOString(),
+      type: 'addNote',
+      note: noteWithCode,
+      nextSerialAfter,
+    });
   };
 
   const handleUpdateNote = (id: string, patch: Partial<DefectNote>) => {
@@ -1419,10 +1813,23 @@ export function App() {
           revisedAt: new Date().toISOString(),
         }
       : {};
-    const merged = existing ? { ...existing, ...patch, ...revisionMeta } : null;
-    setNotes((prev) => prev.map((n) => (n.id === id ? { ...n, ...patch, ...revisionMeta } : n)));
-    if (cloudUser && cloudWorkspace && merged) {
-      runCloudTask(() => updateDefectNoteInCloud(cloudWorkspace, id, merged));
+    const preservedSerial = existing?.defectCode || patch.defectCode || undefined;
+    const merged = existing
+      ? { ...existing, ...patch, defectCode: preservedSerial, ...revisionMeta }
+      : null;
+    setNotes((prev) =>
+      prev.map((n) =>
+        n.id === id ? { ...n, ...patch, defectCode: preservedSerial, ...revisionMeta } : n
+      )
+    );
+    if (merged) {
+      enqueueAndSyncMutation({
+        id: makeOfflineQueueId('upd-note'),
+        createdAt: new Date().toISOString(),
+        type: 'updateNote',
+        noteId: id,
+        note: merged,
+      });
     }
   };
 
@@ -1436,9 +1843,12 @@ export function App() {
       return;
     }
     setNotes((prev) => prev.filter((n) => n.id !== id));
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(() => deleteDefectNoteFromCloud(cloudWorkspace, id));
-    }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('del-note'),
+      createdAt: new Date().toISOString(),
+      type: 'deleteNote',
+      noteId: id,
+    });
   };
 
   const handleDeleteNotes = (ids: string[]) => {
@@ -1452,8 +1862,13 @@ export function App() {
     }
     const idSet = new Set(ids);
     setNotes((prev) => prev.filter((n) => !idSet.has(n.id)));
-    if (cloudUser && cloudWorkspace && ids.length > 0) {
-      runCloudTask(() => deleteDefectNotesBatchFromCloud(cloudWorkspace, ids));
+    if (ids.length > 0) {
+      enqueueAndSyncMutation({
+        id: makeOfflineQueueId('del-notes'),
+        createdAt: new Date().toISOString(),
+        type: 'deleteNotes',
+        noteIds: ids,
+      });
     }
   };
 
@@ -1483,27 +1898,36 @@ export function App() {
       requestedByInspector: currentInspectorName,
       reason: payload.reason.trim(),
       ...(payload.requestType === 'edit' && payload.proposedNote
-        ? { proposedNote: payload.proposedNote }
+        ? {
+            proposedNote: {
+              ...payload.proposedNote,
+              defectCode: targetNote.defectCode || payload.proposedNote.defectCode || '',
+            },
+          }
         : {}),
       createdAt: nowIso,
       updatedAt: nowIso,
     };
 
     setChangeRequests((prev) => [req, ...prev]);
-    if (cloudUser && cloudWorkspace) {
-      try {
-        await createChangeRequestInCloud(cloudWorkspace, cloudUser.uid, req);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.startsWith('{') && msg.includes('"operationType"')) {
-          setCloudFatalError(err instanceof Error ? err : new Error(msg));
-        }
-        return 'Unable to submit request right now.';
-      }
-    }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('creq'),
+      createdAt: nowIso,
+      type: 'createChangeRequest',
+      request: req,
+    });
+    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
     notify(
-      payload.requestType === 'edit' ? 'Edit Request Sent' : 'Delete Request Sent',
-      'Submitted to Main Office Admin for approval.',
+      payload.requestType === 'edit'
+        ? isOfflineNow
+          ? 'Edit Request Saved Offline'
+          : 'Edit Request Sent'
+        : isOfflineNow
+          ? 'Delete Request Saved Offline'
+          : 'Delete Request Sent',
+      isOfflineNow
+        ? 'Saved on this device; will sync to Main Office Admin automatically.'
+        : 'Submitted to Main Office Admin for approval.',
       'success'
     );
     return null;
@@ -1529,7 +1953,7 @@ export function App() {
         );
         const mergedNote: DefectNote = {
           ...existing,
-          defectCode: req.proposedNote.defectCode || undefined,
+          defectCode: existing.defectCode || req.proposedNote.defectCode || undefined,
           inspectionDate: req.proposedNote.inspectionDate,
           sectionName: req.proposedNote.sectionName,
           line: req.proposedNote.line || undefined,
@@ -1549,15 +1973,22 @@ export function App() {
             : {}),
         };
         setNotes((prev) => prev.map((n) => (n.id === existing.id ? mergedNote : n)));
-        if (cloudUser && cloudWorkspace) {
-          runCloudTask(() => updateDefectNoteInCloud(cloudWorkspace, existing.id, mergedNote));
-        }
+        enqueueAndSyncMutation({
+          id: makeOfflineQueueId('upd-note'),
+          createdAt: nowIso,
+          type: 'updateNote',
+          noteId: existing.id,
+          note: mergedNote,
+        });
       }
     } else if (req.requestType === 'delete') {
       setNotes((prev) => prev.filter((n) => n.id !== req.noteId));
-      if (cloudUser && cloudWorkspace) {
-        runCloudTask(() => deleteDefectNoteFromCloud(cloudWorkspace, req.noteId));
-      }
+      enqueueAndSyncMutation({
+        id: makeOfflineQueueId('del-note'),
+        createdAt: nowIso,
+        type: 'deleteNote',
+        noteId: req.noteId,
+      });
     }
 
     setChangeRequests((prev) =>
@@ -1573,16 +2004,14 @@ export function App() {
           : r
       )
     );
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(() =>
-        updateChangeRequestStatusInCloud(
-          cloudWorkspace,
-          currentInspectorName,
-          requestId,
-          'approved'
-        )
-      );
-    }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('creq-status'),
+      createdAt: nowIso,
+      type: 'updateChangeRequestStatus',
+      requestId,
+      status: 'approved',
+      reviewerLabel: currentInspectorName,
+    });
     notify(
       'Request Approved',
       req.requestType === 'edit'
@@ -1618,17 +2047,15 @@ export function App() {
           : r
       )
     );
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(() =>
-        updateChangeRequestStatusInCloud(
-          cloudWorkspace,
-          currentInspectorName,
-          requestId,
-          'rejected',
-          reviewNote
-        )
-      );
-    }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('creq-status'),
+      createdAt: nowIso,
+      type: 'updateChangeRequestStatus',
+      requestId,
+      status: 'rejected',
+      reviewerLabel: currentInspectorName,
+      reviewNote,
+    });
     notify('Request Rejected', 'Floor user change request was declined.', 'success');
   };
 
@@ -1668,12 +2095,18 @@ export function App() {
         return updated;
       })
     );
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(async () => {
-        await saveModelToCloud(cloudWorkspace, cloudUser.uid, model);
-        for (const p of partsToSync) {
-          await savePartToCloud(cloudWorkspace, cloudUser.uid, p);
-        }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('save-model'),
+      createdAt: new Date().toISOString(),
+      type: 'saveModel',
+      model,
+    });
+    for (const p of partsToSync) {
+      enqueueAndSyncMutation({
+        id: makeOfflineQueueId('save-part'),
+        createdAt: new Date().toISOString(),
+        type: 'savePart',
+        part: p,
       });
     }
   };
@@ -1700,9 +2133,12 @@ export function App() {
       if (exists) return prev.map((p) => (p.id === linkedPart.id ? linkedPart : p));
       return [linkedPart, ...prev];
     });
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(() => savePartToCloud(cloudWorkspace, cloudUser.uid, linkedPart));
-    }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('save-part'),
+      createdAt: new Date().toISOString(),
+      type: 'savePart',
+      part: linkedPart,
+    });
   };
 
   const handleSaveSection = (section: ResponsibleSectionSpec) => {
@@ -1719,9 +2155,12 @@ export function App() {
       if (exists) return prev.map((s) => (s.id === section.id ? section : s));
       return [section, ...prev];
     });
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(() => saveSectionToCloud(cloudWorkspace, cloudUser.uid, section));
-    }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('save-sec'),
+      createdAt: new Date().toISOString(),
+      type: 'saveSection',
+      section,
+    });
   };
 
   const handleDeleteModel = (modelId: string) => {
@@ -1746,12 +2185,18 @@ export function App() {
     if (partsToSync.length > 0) {
       setParts(nextParts);
     }
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(async () => {
-        await deleteModelFromCloud(cloudWorkspace, modelId);
-        for (const p of partsToSync) {
-          await savePartToCloud(cloudWorkspace, cloudUser.uid, p);
-        }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('del-model'),
+      createdAt: nowIso,
+      type: 'deleteModel',
+      modelId,
+    });
+    for (const p of partsToSync) {
+      enqueueAndSyncMutation({
+        id: makeOfflineQueueId('save-part'),
+        createdAt: nowIso,
+        type: 'savePart',
+        part: p,
       });
     }
     notify(
@@ -1768,9 +2213,12 @@ export function App() {
     }
     const target = parts.find((p) => p.id === partId);
     setParts((prev) => prev.filter((p) => p.id !== partId));
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(() => deletePartFromCloud(cloudWorkspace, partId));
-    }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('del-part'),
+      createdAt: new Date().toISOString(),
+      type: 'deletePart',
+      partId,
+    });
     notify(
       'Part Deleted',
       target ? `"${target.name}" removed from Parts registry.` : 'Part removed.',
@@ -1792,9 +2240,12 @@ export function App() {
     }
     const target = sections.find((s) => s.id === sectionId);
     setSections((prev) => prev.filter((s) => s.id !== sectionId));
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(() => deleteSectionFromCloud(cloudWorkspace, sectionId));
-    }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('del-sec'),
+      createdAt: new Date().toISOString(),
+      type: 'deleteSection',
+      sectionId,
+    });
     if (alsoDeleteUserIds && target) {
       const targetLower = target.name.trim().toLowerCase();
       const matchingAccounts = sectionAccounts.filter(
@@ -1875,12 +2326,20 @@ export function App() {
         })
       );
     }
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(async () => {
-        await saveLineToCloud(cloudWorkspace, cloudUser.uid, line);
-        for (const n of renamedNotes) {
-          await updateDefectNoteInCloud(cloudWorkspace, n.id, n);
-        }
+    const nowIso = new Date().toISOString();
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('save-line'),
+      createdAt: nowIso,
+      type: 'saveLine',
+      line,
+    });
+    for (const n of renamedNotes) {
+      enqueueAndSyncMutation({
+        id: makeOfflineQueueId('upd-note'),
+        createdAt: nowIso,
+        type: 'updateNote',
+        noteId: n.id,
+        note: n,
       });
     }
   };
@@ -1895,16 +2354,22 @@ export function App() {
       return;
     }
     setLines((prev) => prev.filter((l) => l.id !== id));
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(() => deleteLineFromCloud(cloudWorkspace, id));
-    }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('del-line'),
+      createdAt: new Date().toISOString(),
+      type: 'deleteLine',
+      lineId: id,
+    });
   };
 
   const handleSaveSnapshot = (snap: SavedSummarySnapshot) => {
     setSnapshots((prev) => [snap, ...prev]);
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(() => saveSnapshotToCloud(cloudWorkspace, cloudUser.uid, snap));
-    }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('save-snap'),
+      createdAt: new Date().toISOString(),
+      type: 'saveSnapshot',
+      snapshot: snap,
+    });
     notify('Summary Snapshot Saved', snap.title);
   };
 
@@ -1918,9 +2383,12 @@ export function App() {
       return;
     }
     setSnapshots((prev) => prev.filter((s) => s.id !== id));
-    if (cloudUser && cloudWorkspace) {
-      runCloudTask(() => deleteSnapshotFromCloud(cloudWorkspace, id));
-    }
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('del-snap'),
+      createdAt: new Date().toISOString(),
+      type: 'deleteSnapshot',
+      snapshotId: id,
+    });
     notify('Snapshot Deleted');
   };
 
@@ -2041,7 +2509,9 @@ export function App() {
   }, [isAIStudio, isSectionUser, activeTab]);
 
   const pageTitle =
-    activeTab === 'defects'
+    activeTab === 'dashboard'
+      ? 'QC Dashboard'
+      : activeTab === 'defects'
       ? isSectionUser
         ? 'Entry'
         : 'Defect Notes'
@@ -2081,6 +2551,21 @@ export function App() {
         </div>
 
         <nav className="flex-1 space-y-1.5 p-4" aria-label="Workspace sections">
+          <button
+            type="button"
+            onClick={() => setActiveTab('dashboard')}
+            className={`flex min-h-[44px] w-full items-center justify-between rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+              activeTab === 'dashboard'
+                ? 'bg-blue-700 text-white shadow-xs'
+                : 'text-slate-300 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            <span className="flex items-center gap-2.5 whitespace-nowrap">
+              <LayoutDashboard className="h-4 w-4 shrink-0" />
+              <span>QC Dashboard</span>
+            </span>
+            <span className={`font-mono text-xs tabular-nums ${activeTab === 'dashboard' ? 'text-blue-100' : 'text-slate-400'}`}>Live</span>
+          </button>
           <button
             type="button"
             onClick={() => setActiveTab('defects')}
@@ -2274,7 +2759,11 @@ export function App() {
 
       {/* MAIN CONTENT VIEWPORT */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <OfflineIndicator />
+        <OfflineIndicator
+          pendingSyncCount={offlineQueue.length}
+          isSyncing={isSyncingQueue}
+          onSyncNow={() => void flushOfflineQueue(false)}
+        />
 
         {/* TOP HEADER (Mobile compact 56px + Desktop 64px) */}
         <header className="no-print sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-4 backdrop-blur-sm md:h-16 md:px-8">
@@ -2380,6 +2869,17 @@ export function App() {
         {/* WORKSPACE BODY */}
         <main className="print-full flex-1 px-4 py-5 pb-24 sm:px-6 md:px-8 md:py-6 md:pb-10">
           <div className="mx-auto max-w-7xl">
+            {activeTab === 'dashboard' && (
+              <DashboardView
+                notes={visibleNotesForUser}
+                models={models}
+                parts={parts}
+                activeSection={activeSection || userWorkspaceLink?.sectionName || ''}
+                inspectorName={currentInspectorName}
+                onOpenEntries={() => setActiveTab('defects')}
+                onOpenReports={() => setActiveTab('summary')}
+              />
+            )}
             {activeTab === 'defects' && (
               <DefectNotesView
                 models={models}
@@ -2387,7 +2887,7 @@ export function App() {
                 sections={sections}
                 lines={lines}
                 notes={visibleNotesForUser}
-                nextDefectCode={formatDefectCode(nextSerial)}
+                nextDefectCode={formatDefectCode(computeNextAutoSerial(notes, nextSerial))}
                 activeSection={activeSection}
                 isSectionLocked={isSectionUser}
                 sectionAccounts={sectionAccounts}
@@ -2519,9 +3019,20 @@ export function App() {
       <nav
         aria-label="Mobile navigation"
         className={`no-print fixed bottom-0 left-0 right-0 z-40 grid h-16 ${
-          isSectionUser ? 'grid-cols-3' : isAIStudio ? 'grid-cols-5' : 'grid-cols-4'
+          isSectionUser ? 'grid-cols-4' : isAIStudio ? 'grid-cols-6' : 'grid-cols-5'
         } border-t border-slate-200 bg-white/95 backdrop-blur-md md:hidden`}
       >
+        <button
+          type="button"
+          onClick={() => setActiveTab('dashboard')}
+          className={`relative flex min-h-[44px] flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+            activeTab === 'dashboard' ? 'bg-blue-50/70 text-blue-700' : 'text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          {activeTab === 'dashboard' && <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-blue-700" />}
+          <LayoutDashboard className="h-5 w-5" />
+          <span className="whitespace-nowrap">Dashboard</span>
+        </button>
         <button
           type="button"
           onClick={() => setActiveTab('defects')}

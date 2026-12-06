@@ -105,15 +105,52 @@ export const PWAInstallButton: React.FC = () => {
   );
 };
 
-export const OfflineIndicator: React.FC = () => {
+interface OfflineIndicatorProps {
+  pendingSyncCount?: number;
+  isSyncing?: boolean;
+  onSyncNow?: () => void;
+}
+
+export const OfflineIndicator: React.FC<OfflineIndicatorProps> = ({
+  pendingSyncCount = 0,
+  isSyncing = false,
+  onSyncNow,
+}) => {
   const isOnline = useOnlineStatus();
 
-  if (isOnline) return null;
+  if (isOnline && pendingSyncCount === 0) return null;
+
+  if (!isOnline) {
+    return (
+      <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs font-medium text-amber-900">
+        <div className="flex items-center gap-2">
+          <WifiOff className="h-4 w-4 shrink-0 text-amber-700" />
+          <span>
+            Offline mode active — All entries &amp; data are saved locally on this device
+            {pendingSyncCount > 0 ? ` (${pendingSyncCount} waiting to sync)` : ''}.
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div className="no-print flex items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs font-medium text-amber-900">
-      <WifiOff className="h-4 w-4 shrink-0 text-amber-700" />
-      <span>Offline mode active — Defect notes and validation rules are saved locally on this device.</span>
+    <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-blue-200 bg-blue-50 px-4 py-2 text-xs font-medium text-blue-900">
+      <span>
+        {isSyncing
+          ? `Syncing ${pendingSyncCount} offline change(s) to cloud...`
+          : `${pendingSyncCount} offline change(s) saved locally and waiting to sync.`}
+      </span>
+      {onSyncNow && !isSyncing && (
+        <button
+          type="button"
+          onClick={onSyncNow}
+          className="rounded-md bg-blue-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-800 cursor-pointer"
+        >
+          Sync Now
+        </button>
+      )}
     </div>
   );
 };
+

@@ -944,37 +944,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span>Delete All Users (Exclude Super User)</span>
               </button>
             )}
-            <div className="flex items-center gap-1.5">
-              <label
-                htmlFor="active-section-selector"
-                className="text-[11px] font-semibold text-slate-600 whitespace-nowrap"
-              >
-                Active Section:
-              </label>
-              <select
-                id="active-section-selector"
-                value={activeSection}
-                onChange={(e) => {
-                  const chosen = e.target.value;
-                  onChangeActiveSection(chosen);
-                  onNotify?.(
-                    chosen ? 'Active Section Set' : 'All Sections Active',
-                    chosen
-                      ? `Main office entry is now set to "${chosen}".`
-                      : 'Main office entry is now unrestricted across all sections.',
-                    'success'
-                  );
-                }}
-                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-900 focus:border-blue-600 focus:outline-none cursor-pointer"
-              >
-                <option value="">All Sections</option>
-                {loginSectionNames.map((secName) => (
-                  <option key={secName} value={secName}>
-                    {secName}
-                  </option>
-                ))}
-              </select>
-            </div>
+
 
             {loginSectionNames.length > 3 && (
               <div className="relative w-full sm:w-56">
@@ -1028,10 +998,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 secAccounts.length > 0
                   ? secAccounts[0].lineEnabled ?? security.lineEnabled
                   : security.lineEnabled;
-              const isMainActive =
-                activeSection.trim().toLowerCase() === secName.toLowerCase();
-
-              return (
+                return (
                 <div
                   key={secName}
                   onClick={() => openSectionWindow(secName)}
@@ -1048,11 +1015,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-bold text-slate-900">{secName}</span>
-                      {isMainActive && (
-                        <span className="rounded bg-blue-700 px-2 py-0.5 text-[10px] font-semibold text-white">
-                          Active Main Entry
-                        </span>
-                      )}
                       <span
                         className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${
                           secLineOn
@@ -1073,34 +1035,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     className="flex flex-wrap items-center gap-2 shrink-0"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (isMainActive) {
-                          onChangeActiveSection('');
-                          onNotify?.(
-                            'All Sections Active',
-                            'Main office entry is now unrestricted across all sections.',
-                            'success'
-                          );
-                        } else {
-                          onChangeActiveSection(secName);
-                          onNotify?.(
-                            'Active Section Set',
-                            `"${secName}" is now the Active Section.`,
-                            'success'
-                          );
-                        }
-                      }}
-                      className={`inline-flex min-h-[38px] items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer ${
-                        isMainActive
-                          ? 'border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700'
-                          : 'border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100'
-                      }`}
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>{isMainActive ? 'Active' : 'Set Active'}</span>
-                    </button>
+
                     <button
                       type="button"
                       onClick={() => openEditSectionWindow(secName)}
@@ -1652,47 +1587,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           aria-labelledby="section-settings-modal-title"
         >
           <div className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-t-2xl border border-slate-200 bg-white sm:rounded-xl">
-            {/* Modal Top Header */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/80 px-5 py-4 sm:px-6">
               <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3
-                    id="section-settings-modal-title"
-                    className="text-base font-bold text-slate-900"
-                  >
-                    {selectedSectionModal} — Section Settings
-                  </h3>
-                  {activeSection.trim().toLowerCase() ===
-                    selectedSectionModal.trim().toLowerCase() && (
-                    <span className="rounded bg-blue-700 px-2 py-0.5 text-[10px] font-semibold text-white">
-                      Active Main Entry
-                    </span>
-                  )}
-                </div>
+                <h3
+                  id="section-settings-modal-title"
+                  className="text-base font-bold text-slate-900"
+                >
+                  {selectedSectionModal} — Section Settings
+                </h3>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  Manage users, passwords, and lines only for {selectedSectionModal}.
+                  Manage users, passwords, and lines for {selectedSectionModal}.
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {activeSection.trim().toLowerCase() !==
-                  selectedSectionModal.trim().toLowerCase() && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onChangeActiveSection(selectedSectionModal);
-                      onNotify?.(
-                        'Active Section Set',
-                        `Main office entries will default to "${selectedSectionModal}".`,
-                        'success'
-                      );
-                    }}
-                    className="min-h-[36px] rounded-lg border border-blue-200 bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
-                  >
-                    Set Active Entry
-                  </button>
-                )}
-
                 <button
                   type="button"
                   onClick={() => openEditSectionWindow(selectedSectionModal)}
@@ -2203,8 +2111,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-800">
                                   ID: @{acc.username}
                                 </span>
-                                <span className="rounded border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-xs font-semibold text-amber-900">
-                                  Pass: {acc.accessPassword || 'Not stored'}
+                                <span className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-semibold text-slate-600">
+                                  Password: Hidden
                                 </span>
                                 <span
                                   className={`text-[11px] font-semibold ${
@@ -2235,7 +2143,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                     onClick={() => {
                                       setEditingAccountId(null);
                                       setPasswordAccountId(acc.id);
-                                      setFloorCurrentPass(acc.accessPassword || '');
+                                      setFloorCurrentPass('');
                                       setFloorNewPass('');
                                       setFloorConfirmPass('');
                                       setFloorPassError(null);
