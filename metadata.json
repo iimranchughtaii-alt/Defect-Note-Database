@@ -1,0 +1,6 @@
+{
+  "name": "LineSpec QC",
+  "description": "Quality control defect notes logger, model and part data validation manager, and on-demand inspection summary generator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
