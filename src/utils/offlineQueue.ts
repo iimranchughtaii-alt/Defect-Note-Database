@@ -1,6 +1,8 @@
 import {
   ChangeRequestSpec,
+  DefectDescriptionSpec,
   DefectNote,
+  LocationSpec,
   PartSpec,
   ProductModel,
   ProductionLineSpec,
@@ -34,6 +36,10 @@ export type OfflineQueueItem =
   | { id: string; createdAt: string; type: 'deleteSection'; sectionId: string }
   | { id: string; createdAt: string; type: 'saveLine'; line: ProductionLineSpec }
   | { id: string; createdAt: string; type: 'deleteLine'; lineId: string }
+  | { id: string; createdAt: string; type: 'saveLocation'; location: LocationSpec }
+  | { id: string; createdAt: string; type: 'deleteLocation'; locationId: string }
+  | { id: string; createdAt: string; type: 'saveDefectDescription'; defectDescription: DefectDescriptionSpec }
+  | { id: string; createdAt: string; type: 'deleteDefectDescription'; defectDescriptionId: string }
   | { id: string; createdAt: string; type: 'updateActiveSection'; activeSection: string }
   | { id: string; createdAt: string; type: 'updateSecurity'; security: SecuritySettings };
 
@@ -88,6 +94,12 @@ export function enqueueOfflineQueueItem(
     next = next.filter((q) => !(q.type === 'saveSection' && q.section.id === item.section.id));
   } else if (item.type === 'saveLine') {
     next = next.filter((q) => !(q.type === 'saveLine' && q.line.id === item.line.id));
+  } else if (item.type === 'saveLocation') {
+    next = next.filter((q) => !(q.type === 'saveLocation' && q.location.id === item.location.id));
+  } else if (item.type === 'saveDefectDescription') {
+    next = next.filter(
+      (q) => !(q.type === 'saveDefectDescription' && q.defectDescription.id === item.defectDescription.id)
+    );
   } else if (item.type === 'updateActiveSection') {
     next = next.filter((q) => q.type !== 'updateActiveSection');
   } else if (item.type === 'updateSecurity') {
@@ -172,6 +184,8 @@ export function mergeCatalogWithOfflineQueue(
     parts?: PartSpec[];
     sections?: ResponsibleSectionSpec[];
     lines?: ProductionLineSpec[];
+    locations?: LocationSpec[];
+    defectDescriptions?: DefectDescriptionSpec[];
   },
   queue: OfflineQueueItem[]
 ) {
@@ -180,6 +194,10 @@ export function mergeCatalogWithOfflineQueue(
   const partMap = data.parts ? new Map(data.parts.map((p) => [p.id, p])) : null;
   const sectionMap = data.sections ? new Map(data.sections.map((s) => [s.id, s])) : null;
   const lineMap = data.lines ? new Map(data.lines.map((l) => [l.id, l])) : null;
+  const locationMap = data.locations ? new Map(data.locations.map((loc) => [loc.id, loc])) : null;
+  const defectDescriptionMap = data.defectDescriptions
+    ? new Map(data.defectDescriptions.map((d) => [d.id, d]))
+    : null;
 
   for (const item of queue) {
     if (item.type === 'saveModel' && modelMap) modelMap.set(item.model.id, item.model);
@@ -190,6 +208,14 @@ export function mergeCatalogWithOfflineQueue(
     if (item.type === 'deleteSection' && sectionMap) sectionMap.delete(item.sectionId);
     if (item.type === 'saveLine' && lineMap) lineMap.set(item.line.id, item.line);
     if (item.type === 'deleteLine' && lineMap) lineMap.delete(item.lineId);
+    if (item.type === 'saveLocation' && locationMap) locationMap.set(item.location.id, item.location);
+    if (item.type === 'deleteLocation' && locationMap) locationMap.delete(item.locationId);
+    if (item.type === 'saveDefectDescription' && defectDescriptionMap) {
+      defectDescriptionMap.set(item.defectDescription.id, item.defectDescription);
+    }
+    if (item.type === 'deleteDefectDescription' && defectDescriptionMap) {
+      defectDescriptionMap.delete(item.defectDescriptionId);
+    }
   }
 
   return {
@@ -197,5 +223,13 @@ export function mergeCatalogWithOfflineQueue(
     ...(partMap ? { parts: Array.from(partMap.values()) } : {}),
     ...(sectionMap ? { sections: Array.from(sectionMap.values()) } : {}),
     ...(lineMap ? { lines: Array.from(lineMap.values()).sort((a, b) => a.name.localeCompare(b.name)) } : {}),
+    ...(locationMap ? { locations: Array.from(locationMap.values()) } : {}),
+    ...(defectDescriptionMap
+      ? {
+          defectDescriptions: Array.from(defectDescriptionMap.values()).sort((a, b) =>
+            a.name.localeCompare(b.name)
+          ),
+        }
+      : {}),
   };
 }

@@ -1,44 +1,14 @@
 import { useEffect, useState } from 'react';
 
 function detectAIStudioPreview(): boolean {
-  if (typeof window === 'undefined') return true;
+  if (typeof window === 'undefined') return false;
 
-  // 1. Embedded inside AI Studio Preview iframe (Desktop Web or AI Studio Mobile PWA)
-  let isInIframe = false;
-  try {
-    isInIframe = window.self !== window.top;
-  } catch {
-    isInIframe = true;
-  }
-
-  let isAIStudioAncestor = false;
-  try {
-    const origins = window.location.ancestorOrigins;
-    if (origins && origins.length > 0) {
-      isAIStudioAncestor = Array.from(origins).some((origin) =>
-        /aistudio\.google\.com|ai\.studio|makersuite\.google\.com/i.test(origin)
-      );
-    }
-  } catch {
-    // Ignore cross-origin restrictions
-  }
-
-  if (isInIframe || isAIStudioAncestor) {
-    return true;
-  }
-
-  // 2. Installed PWA, WebAPK, or Trusted Web Activity (TWA) APK
-  const isStandaloneApp =
-    window.matchMedia('(display-mode: standalone)').matches ||
-    window.matchMedia('(display-mode: fullscreen)').matches ||
-    window.matchMedia('(display-mode: minimal-ui)').matches ||
-    Boolean((window.navigator as { standalone?: boolean }).standalone);
-
-  if (isStandaloneApp) {
+  // 0. Never show GitHub on the published Shared App URL (ais-pre-*)
+  if (/^ais-pre-/i.test(window.location.hostname)) {
     return false;
   }
 
-  // 3. Capacitor, Cordova, React Native, or local-asset Android APK wrappers
+  // 1. Always hide inside Capacitor, Cordova, React Native, or local-asset Android APK wrappers
   const isNativeWrapper =
     Boolean((window as { Capacitor?: unknown }).Capacitor) ||
     Boolean((window as { Cordova?: unknown }).Cordova) ||
@@ -50,8 +20,7 @@ function detectAIStudioPreview(): boolean {
     return false;
   }
 
-  // 4. Native Android Studio WebView APK (even if pointing to ais-dev/ais-pre URL)
-  // Only allow if opened directly from Google AI Studio's Android app.
+  // 2. Native Google AI Studio Android app referrer -> show
   const isAIStudioAndroidReferrer =
     /^android-app:\/\/com\.google\.android\.apps\.aistudio/i.test(
       document.referrer
@@ -60,6 +29,33 @@ function detectAIStudioPreview(): boolean {
     return true;
   }
 
+  // 3. Embedded inside AI Studio Preview iframe (Desktop Web, Mobile PWA, or AI Studio App)
+  let isInIframe = false;
+  try {
+    isInIframe = window.self !== window.top;
+  } catch {
+    isInIframe = true;
+  }
+
+  let isAIStudioAncestor = false;
+  let hasAncestorOrigins = false;
+  try {
+    const origins = window.location.ancestorOrigins;
+    if (origins && origins.length > 0) {
+      hasAncestorOrigins = true;
+      isAIStudioAncestor = Array.from(origins).some((origin) =>
+        /aistudio\.google\.com|ai\.studio|makersuite\.google\.com|usercontent\.goog/i.test(origin)
+      );
+    }
+  } catch {
+    // Ignore cross-origin restrictions
+  }
+
+  if (isAIStudioAncestor || (isInIframe && !hasAncestorOrigins)) {
+    return true;
+  }
+
+  // 4. Hide inside any standalone Android WebView APK
   const isWebViewApk =
     /;\s*wv\)/i.test(window.navigator.userAgent) ||
     document.referrer.startsWith('android-app://');
@@ -68,19 +64,24 @@ function detectAIStudioPreview(): boolean {
     return false;
   }
 
-  // 5. Regular browser preview on AI Studio URLs or local development
-  const hostname = window.location.hostname;
-  const isAIStudioPreviewHost =
-    /^(ais-dev-|ais-pre-).*\.run\.app$/i.test(hostname) ||
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1';
+  // 5. Always hide inside installed PWA, WebAPK, or Trusted Web Activity (TWA) APK
+  const isStandaloneApp =
+    window.matchMedia('(display-mode: standalone)').matches ||
+    window.matchMedia('(display-mode: fullscreen)').matches ||
+    window.matchMedia('(display-mode: minimal-ui)').matches ||
+    Boolean((window.navigator as { standalone?: boolean }).standalone);
 
-  return isAIStudioPreviewHost;
+  if (isStandaloneApp) {
+    return false;
+  }
+
+  // 6. Hide when opened directly via link in Desktop or Mobile browser tabs
+  return false;
 }
 
 /**
- * Returns true in AI Studio preview (desktop, browser tab, or AI Studio mobile app/PWA)
- * and false inside any installed PWA, TWA, Capacitor/Cordova APK, or Android WebView APK.
+ * Returns true ONLY inside the AI Studio Preview iframe (or AI Studio Android app),
+ * and false when opened as a direct link on desktop/mobile browsers or inside an installed PWA/APK.
  */
 export function useIsAIStudio(): boolean {
   const [isPreview, setIsPreview] = useState<boolean>(() =>

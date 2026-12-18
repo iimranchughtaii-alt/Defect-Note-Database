@@ -18,7 +18,9 @@ import {
 import { OperationType, db, handleFirestoreError } from '../firebase';
 import {
   ChangeRequestSpec,
+  DefectDescriptionSpec,
   DefectNote,
+  LocationSpec,
   PartSpec,
   ProductModel,
   ProductionLineSpec,
@@ -45,6 +47,8 @@ export interface WorkspaceSeedPayload {
   parts: PartSpec[];
   sections: ResponsibleSectionSpec[];
   lines: ProductionLineSpec[];
+  locations: LocationSpec[];
+  defectDescriptions?: DefectDescriptionSpec[];
   notes: DefectNote[];
   snapshots: SavedSummarySnapshot[];
 }
@@ -76,6 +80,8 @@ export interface WorkspaceCallbacks {
   onParts: (parts: PartSpec[]) => void;
   onSections: (sections: ResponsibleSectionSpec[]) => void;
   onLines: (lines: ProductionLineSpec[]) => void;
+  onLocations: (locations: LocationSpec[]) => void;
+  onDefectDescriptions?: (defectDescriptions: DefectDescriptionSpec[]) => void;
   onNotes: (notes: DefectNote[]) => void;
   onSnapshots: (snapshots: SavedSummarySnapshot[]) => void;
   onSectionAccounts?: (accounts: SectionAccountSpec[]) => void;
@@ -177,6 +183,7 @@ export function isOfflineOrNetworkError(error: unknown): boolean {
     msg.includes('offline') ||
     msg.includes('timeout') ||
     msg.includes('timed out') ||
+    msg.includes("didn't respond") ||
     msg.includes('deadline-exceeded') ||
     msg.includes('err_internet_disconnected') ||
     msg.includes('could not reach cloud firestore')
@@ -454,6 +461,48 @@ export async function ensureUserWorkspace(
     }
   }
 
+  for (const loc of seed.locations) {
+    const id = sanitizeId(loc.id, 'loc');
+    const path = `${wsPath}/locations/${id}`;
+    try {
+      await setDoc(doc(db, 'workspaces', wsId, 'locations', id), {
+        id,
+        workspaceOwnerId: wsId,
+        memberUids,
+        name: clampString(loc.name, 80) || 'Before',
+        sectionNames: normalizeSectionNamesList(loc.sectionNames),
+        active: loc.active !== false,
+        createdBy: wsId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  }
+
+  for (const desc of seed.defectDescriptions ?? []) {
+    const id = sanitizeId(desc.id, 'desc');
+    const cleanName = clampString(desc.name, 500);
+    if (cleanName.length < 2) continue;
+    const path = `${wsPath}/defectDescriptions/${id}`;
+    try {
+      await setDoc(doc(db, 'workspaces', wsId, 'defectDescriptions', id), {
+        id,
+        workspaceOwnerId: wsId,
+        memberUids,
+        name: cleanName,
+        sectionNames: normalizeSectionNamesList(desc.sectionNames),
+        active: desc.active !== false,
+        createdBy: wsId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  }
+
   for (const n of seed.notes) {
     const mId = sanitizeId(n.modelId, 'model');
     const pId = sanitizeId(n.partId, 'part');
@@ -479,7 +528,7 @@ export async function ensureUserWorkspace(
         line: clampString(n.line ?? '', 80),
         modelId: mId,
         partId: pId,
-        stage: n.stage === 'After' ? 'After' : 'Before',
+        stage: clampString(n.stage, 80) || 'Before',
         disposition: n.disposition === 'Rework' ? 'Rework' : 'Rejected',
         affectedQty: Math.max(1, Math.min(1000000, Math.floor(Number(n.affectedQty) || 1))),
         dispositionReason: reasonStr,
@@ -510,7 +559,7 @@ export async function ensureUserWorkspace(
           line: clampString(snap.filter?.line ?? 'ALL', 80) || 'ALL',
           modelId: clampString(snap.filter?.modelId ?? 'ALL', 128) || 'ALL',
           partId: clampString(snap.filter?.partId ?? 'ALL', 128) || 'ALL',
-          stage: snap.filter?.stage ?? 'ALL',
+          stage: clampString(snap.filter?.stage ?? 'ALL', 80) || 'ALL',
           disposition: snap.filter?.disposition ?? 'ALL',
           responsibleSection: clampString(snap.filter?.responsibleSection ?? 'ALL', 120) || 'ALL',
         },
@@ -774,6 +823,79 @@ export function subscribeToWorkspaceBundle(
     )
   );
 
+  const locationsPath = `${wsPath}/locations`;
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'locations'), where('memberUids', 'array-contains', currentUid)),
+      (snap) => {
+        const list: LocationSpec[] = snap.docs.map((d) => {
+          const x = d.data();
+          const secList = normalizeSectionNamesList(x.sectionNames);
+          return {
+            id: String(x.id || d.id),
+            name: String(x.name || ''),
+            ...(secList.length > 0 ? { sectionNames: secList } : {}),
+            active: x.active !== false,
+            updatedAt: toIsoString(x.updatedAt),
+          };
+        });
+        list.sort((a, b) => {
+          const aLower = a.name.trim().toLowerCase();
+          const bLower = b.name.trim().toLowerCase();
+          if (aLower === 'before' && bLower !== 'before') return -1;
+          if (bLower === 'before' && aLower !== 'before') return 1;
+          if (aLower === 'after' && bLower !== 'after') return -1;
+          if (bLower === 'after' && aLower !== 'after') return 1;
+          return a.name.localeCompare(b.name);
+        });
+        callbacks.onLocations(list);
+      },
+      (error) => {
+        if (isOfflineOrNetworkError(error)) return;
+        try {
+          handleFirestoreError(error, OperationType.LIST, locationsPath);
+        } catch (wrapped) {
+          callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    )
+  );
+
+  const defectDescriptionsPath = `${wsPath}/defectDescriptions`;
+  if (callbacks.onDefectDescriptions) {
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, 'workspaces', wsId, 'defectDescriptions'),
+          where('memberUids', 'array-contains', currentUid)
+        ),
+        (snap) => {
+          const list: DefectDescriptionSpec[] = snap.docs.map((d) => {
+            const x = d.data();
+            const secList = normalizeSectionNamesList(x.sectionNames);
+            return {
+              id: String(x.id || d.id),
+              name: String(x.name || ''),
+              ...(secList.length > 0 ? { sectionNames: secList } : {}),
+              active: x.active !== false,
+              updatedAt: toIsoString(x.updatedAt),
+            };
+          });
+          list.sort((a, b) => a.name.localeCompare(b.name));
+          callbacks.onDefectDescriptions?.(list);
+        },
+        (error) => {
+          if (isOfflineOrNetworkError(error)) return;
+          try {
+            handleFirestoreError(error, OperationType.LIST, defectDescriptionsPath);
+          } catch (wrapped) {
+            callbacks.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+          }
+        }
+      )
+    );
+  }
+
   const notesPath = `${wsPath}/notes`;
   unsubs.push(
     onSnapshot(
@@ -809,7 +931,7 @@ export function subscribeToWorkspaceBundle(
             ...(lineName ? { line: lineName } : {}),
             modelId: String(x.modelId || ''),
             partId: String(x.partId || ''),
-            stage: x.stage === 'After' ? 'After' : 'Before',
+            stage: clampString(x.stage, 80) || 'Before',
             disposition: x.disposition === 'Rework' ? 'Rework' : 'Rejected',
             affectedQty: Number(x.affectedQty) || 1,
             dispositionReason: String(x.dispositionReason || ''),
@@ -988,7 +1110,7 @@ export function subscribeToWorkspaceBundle(
                       line: String(p.line || ''),
                       modelId: String(p.modelId || ''),
                       partId: String(p.partId || ''),
-                      stage: p.stage === 'After' ? 'After' : 'Before',
+                      stage: clampString(p.stage, 80) || 'Before',
                       disposition: p.disposition === 'Rework' ? 'Rework' : 'Rejected',
                       affectedQty: Number(p.affectedQty) || 1,
                       dispositionReason: String(p.dispositionReason || ''),
@@ -1274,6 +1396,128 @@ export async function deleteLineFromCloud(
   }
 }
 
+export async function saveLocationToCloud(
+  ws: CloudWorkspaceDoc,
+  currentUid: string,
+  location: LocationSpec
+): Promise<void> {
+  const id = sanitizeId(location.id, 'loc');
+  const path = `workspaces/${ws.workspaceId}/locations/${id}`;
+  const ref = doc(db, 'workspaces', ws.workspaceId, 'locations', id);
+  const sectionNames = normalizeSectionNamesList(location.sectionNames);
+  try {
+    let existingExists = false;
+    try {
+      const existing = await getDoc(ref);
+      existingExists = existing.exists();
+    } catch (readErr) {
+      if (isOfflineOrNetworkError(readErr)) {
+        throw new OfflineSyncError();
+      }
+      throw readErr;
+    }
+    if (existingExists) {
+      await updateDoc(ref, {
+        name: clampString(location.name, 80) || 'Before',
+        sectionNames,
+        active: location.active !== false,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const meta = await resolveServerWorkspaceMeta(ws, currentUid);
+      await setDoc(ref, {
+        id,
+        workspaceOwnerId: meta.ownerId,
+        memberUids: meta.memberUids,
+        name: clampString(location.name, 80) || 'Before',
+        sectionNames,
+        active: location.active !== false,
+        createdBy: sanitizeId(currentUid, 'uid'),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteLocationFromCloud(
+  ws: CloudWorkspaceDoc,
+  locationId: string
+): Promise<void> {
+  const id = sanitizeId(locationId, 'loc');
+  const path = `workspaces/${ws.workspaceId}/locations/${id}`;
+  try {
+    await deleteDoc(doc(db, 'workspaces', ws.workspaceId, 'locations', id));
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveDefectDescriptionToCloud(
+  ws: CloudWorkspaceDoc,
+  currentUid: string,
+  defectDescription: DefectDescriptionSpec
+): Promise<void> {
+  const id = sanitizeId(defectDescription.id, 'desc');
+  const path = `workspaces/${ws.workspaceId}/defectDescriptions/${id}`;
+  const ref = doc(db, 'workspaces', ws.workspaceId, 'defectDescriptions', id);
+  const sectionNames = normalizeSectionNamesList(defectDescription.sectionNames);
+  const cleanName = clampString(defectDescription.name, 500);
+  if (cleanName.length < 2) {
+    throw new Error('Defect Description must be at least 2 characters.');
+  }
+  try {
+    let existingExists = false;
+    try {
+      const existing = await getDoc(ref);
+      existingExists = existing.exists();
+    } catch (readErr) {
+      if (isOfflineOrNetworkError(readErr)) {
+        throw new OfflineSyncError();
+      }
+      throw readErr;
+    }
+    if (existingExists) {
+      await updateDoc(ref, {
+        name: cleanName,
+        sectionNames,
+        active: defectDescription.active !== false,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const meta = await resolveServerWorkspaceMeta(ws, currentUid);
+      await setDoc(ref, {
+        id,
+        workspaceOwnerId: meta.ownerId,
+        memberUids: meta.memberUids,
+        name: cleanName,
+        sectionNames,
+        active: defectDescription.active !== false,
+        createdBy: sanitizeId(currentUid, 'uid'),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteDefectDescriptionFromCloud(
+  ws: CloudWorkspaceDoc,
+  defectDescriptionId: string
+): Promise<void> {
+  const id = sanitizeId(defectDescriptionId, 'desc');
+  const path = `workspaces/${ws.workspaceId}/defectDescriptions/${id}`;
+  try {
+    await deleteDoc(doc(db, 'workspaces', ws.workspaceId, 'defectDescriptions', id));
+  } catch (error) {
+    assertNotPermissionError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function addDefectNoteToCloud(
   ws: CloudWorkspaceDoc,
   currentUid: string,
@@ -1294,6 +1538,7 @@ export async function addDefectNoteToCloud(
 
   try {
     const meta = await resolveServerWorkspaceMeta(ws, currentUid);
+    let alreadyPersisted = false;
     try {
       await setDoc(ref, {
         id,
@@ -1305,7 +1550,7 @@ export async function addDefectNoteToCloud(
         line: clampString(note.line ?? '', 80),
         modelId,
         partId,
-        stage: note.stage === 'After' ? 'After' : 'Before',
+        stage: clampString(note.stage, 80) || 'Before',
         disposition: note.disposition === 'Rework' ? 'Rework' : 'Rejected',
         affectedQty: Math.max(1, Math.min(1000000, Math.floor(Number(note.affectedQty) || 1))),
         dispositionReason: clampString(note.dispositionReason, 500),
@@ -1319,11 +1564,14 @@ export async function addDefectNoteToCloud(
     } catch (writeErr) {
       if (isPermissionDeniedError(writeErr)) {
         try {
-          const [modelSnap, partSnap] = await Promise.all([
+          const [existingNoteSnap, modelSnap, partSnap] = await Promise.all([
+            getDocFromServer(ref),
             getDocFromServer(doc(db, 'workspaces', ws.workspaceId, 'models', modelId)),
             getDocFromServer(doc(db, 'workspaces', ws.workspaceId, 'parts', partId)),
           ]);
-          if (!modelSnap.exists() || !partSnap.exists()) {
+          if (existingNoteSnap.exists()) {
+            alreadyPersisted = true;
+          } else if (!modelSnap.exists() || !partSnap.exists()) {
             throw new CatalogSyncValidationError(
               'Selected Model or Part is not synced on the server. Tap Sync Now and re-select Model & Part.'
             );
@@ -1337,7 +1585,9 @@ export async function addDefectNoteToCloud(
           }
         }
       }
-      throw writeErr;
+      if (!alreadyPersisted) {
+        throw writeErr;
+      }
     }
 
     if (nextSerialAfter && Number.isInteger(nextSerialAfter)) {
@@ -1383,7 +1633,7 @@ export async function updateDefectNoteInCloud(
       line: clampString(merged.line ?? '', 80),
       modelId: sanitizeId(merged.modelId, 'model'),
       partId: sanitizeId(merged.partId, 'part'),
-      stage: merged.stage === 'After' ? 'After' : 'Before',
+      stage: clampString(merged.stage, 80) || 'Before',
       disposition: merged.disposition === 'Rework' ? 'Rework' : 'Rejected',
       affectedQty: Math.max(1, Math.min(1000000, Math.floor(Number(merged.affectedQty) || 1))),
       dispositionReason: clampString(merged.dispositionReason, 500),
@@ -1438,35 +1688,54 @@ export async function saveSnapshotToCloud(
 ): Promise<void> {
   const id = sanitizeId(snap.id, 'snap');
   const path = `workspaces/${ws.workspaceId}/snapshots/${id}`;
+  const snapRef = doc(db, 'workspaces', ws.workspaceId, 'snapshots', id);
   try {
     const meta = await resolveServerWorkspaceMeta(ws, currentUid);
-    await setDoc(doc(db, 'workspaces', ws.workspaceId, 'snapshots', id), {
-      id,
-      workspaceOwnerId: meta.ownerId,
-      memberUids: meta.memberUids,
-      title: clampString(snap.title, 160) || 'QC Summary',
-      generatedAt: clampString(snap.generatedAt, 64) || new Date().toISOString(),
-      filter: {
-        datePreset: snap.filter?.datePreset ?? 'all',
-        startDate: clampString(snap.filter?.startDate ?? '', 20),
-        endDate: clampString(snap.filter?.endDate ?? '', 20),
-        entrySection: clampString(snap.filter?.entrySection ?? 'ALL', 120) || 'ALL',
-        line: clampString(snap.filter?.line ?? 'ALL', 80) || 'ALL',
-        modelId: clampString(snap.filter?.modelId ?? 'ALL', 128) || 'ALL',
-        partId: clampString(snap.filter?.partId ?? 'ALL', 128) || 'ALL',
-        stage: snap.filter?.stage ?? 'ALL',
-        disposition: snap.filter?.disposition ?? 'ALL',
-        responsibleSection: clampString(snap.filter?.responsibleSection ?? 'ALL', 120) || 'ALL',
-      },
-      totalNotes: Math.max(0, Math.floor(snap.totalNotes || 0)),
-      totalUnits: Math.max(0, Math.floor(snap.totalUnits || 0)),
-      rejectedUnits: Math.max(0, Math.floor(snap.rejectedUnits || 0)),
-      reworkUnits: Math.max(0, Math.floor(snap.reworkUnits || 0)),
-      reportText: clampString(snap.reportText, 20000),
-      createdBy: sanitizeId(currentUid, 'uid'),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    try {
+      await setDoc(snapRef, {
+        id,
+        workspaceOwnerId: meta.ownerId,
+        memberUids: meta.memberUids,
+        title: clampString(snap.title, 160) || 'QC Summary',
+        generatedAt: clampString(snap.generatedAt, 64) || new Date().toISOString(),
+        filter: {
+          datePreset: snap.filter?.datePreset ?? 'all',
+          startDate: clampString(snap.filter?.startDate ?? '', 20),
+          endDate: clampString(snap.filter?.endDate ?? '', 20),
+          entrySection: clampString(snap.filter?.entrySection ?? 'ALL', 120) || 'ALL',
+          line: clampString(snap.filter?.line ?? 'ALL', 80) || 'ALL',
+          modelId: clampString(snap.filter?.modelId ?? 'ALL', 128) || 'ALL',
+          partId: clampString(snap.filter?.partId ?? 'ALL', 128) || 'ALL',
+          stage: clampString(snap.filter?.stage ?? 'ALL', 80) || 'ALL',
+          disposition: snap.filter?.disposition ?? 'ALL',
+          responsibleSection: clampString(snap.filter?.responsibleSection ?? 'ALL', 120) || 'ALL',
+        },
+        totalNotes: Math.max(0, Math.floor(snap.totalNotes || 0)),
+        totalUnits: Math.max(0, Math.floor(snap.totalUnits || 0)),
+        rejectedUnits: Math.max(0, Math.floor(snap.rejectedUnits || 0)),
+        reworkUnits: Math.max(0, Math.floor(snap.reworkUnits || 0)),
+        reportText: clampString(snap.reportText, 20000),
+        createdBy: sanitizeId(currentUid, 'uid'),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (writeErr) {
+      if (isPermissionDeniedError(writeErr)) {
+        try {
+          const existingSnap = await getDocFromServer(snapRef);
+          if (existingSnap.exists()) {
+            return;
+          }
+        } catch (checkErr) {
+          if (isPermissionDeniedError(checkErr)) {
+            throw new WorkspaceAccessError(
+              'This User ID was disabled or removed by Main Office Admin.'
+            );
+          }
+        }
+      }
+      throw writeErr;
+    }
   } catch (error) {
     assertNotPermissionError(error, OperationType.CREATE, path);
   }
@@ -1544,6 +1813,8 @@ export async function updateWorkspaceMembersInCloud(
       'parts',
       'sections',
       'lines',
+      'locations',
+      'defectDescriptions',
       'notes',
       'snapshots',
       'changeRequests',
@@ -1910,10 +2181,11 @@ export async function createChangeRequestInCloud(
   const cleanUid = sanitizeId(currentUid, 'uid');
   const noteId = sanitizeId(req.noteId, 'qcn');
   const p = req.proposedNote;
+  const reqRef = doc(db, 'workspaces', ws.workspaceId, 'changeRequests', id);
   try {
     const meta = await resolveServerWorkspaceMeta(ws, currentUid);
     try {
-      await setDoc(doc(db, 'workspaces', ws.workspaceId, 'changeRequests', id), {
+      await setDoc(reqRef, {
         id,
         workspaceOwnerId: meta.ownerId,
         memberUids: meta.memberUids,
@@ -1936,7 +2208,7 @@ export async function createChangeRequestInCloud(
                 line: clampString(p.line ?? '', 80),
                 modelId: sanitizeId(p.modelId, 'model'),
                 partId: sanitizeId(p.partId, 'part'),
-                stage: p.stage === 'After' ? 'After' : 'Before',
+                stage: clampString(p.stage, 80) || 'Before',
                 disposition: p.disposition === 'Rework' ? 'Rework' : 'Rejected',
                 affectedQty: Math.max(1, Math.min(1000000, Math.floor(Number(p.affectedQty) || 1))),
                 dispositionReason: clampString(p.dispositionReason, 500),
@@ -1951,7 +2223,13 @@ export async function createChangeRequestInCloud(
     } catch (writeErr) {
       if (isPermissionDeniedError(writeErr)) {
         try {
-          const noteSnap = await getDocFromServer(doc(db, 'workspaces', ws.workspaceId, 'notes', noteId));
+          const [existingReqSnap, noteSnap] = await Promise.all([
+            getDocFromServer(reqRef),
+            getDocFromServer(doc(db, 'workspaces', ws.workspaceId, 'notes', noteId)),
+          ]);
+          if (existingReqSnap.exists()) {
+            return;
+          }
           if (!noteSnap.exists()) {
             throw new CatalogSyncValidationError(
               'The target defect note no longer exists on the server. Tap Sync Now to refresh.'

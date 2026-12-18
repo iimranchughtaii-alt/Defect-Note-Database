@@ -26,6 +26,7 @@ import {
 import {
   DefectNote,
   DispositionType,
+  LocationSpec,
   PartSpec,
   ProductModel,
   ProductionLineSpec,
@@ -49,6 +50,7 @@ interface SummaryViewProps {
   parts: PartSpec[];
   sections: ResponsibleSectionSpec[];
   lines: ProductionLineSpec[];
+  locations?: LocationSpec[];
   notes: DefectNote[];
   activeSection?: string;
   isSectionLocked?: boolean;
@@ -93,8 +95,7 @@ interface CombinedChartPoint {
   rejectedUnits: number;
   reworkUnits: number;
   unitCount: number;
-  beforeUnits?: number;
-  afterUnits?: number;
+  locationUnits?: Record<string, number>;
   noteCount: number;
   sharePercent: number;
   rejRatePct: number;
@@ -164,9 +165,13 @@ const CustomQCTooltip: React.FC<CustomTooltipProps> = ({ active, payload, isDail
         </span>
       </div>
 
-      {typeof pt.beforeUnits === 'number' && typeof pt.afterUnits === 'number' && (
+      {pt.locationUnits && Object.keys(pt.locationUnits).length > 0 && (
         <div className="mt-1 font-mono text-[11px] tabular-nums text-sky-200/90">
-          Location: Before {pt.beforeUnits} · After {pt.afterUnits}
+          Location:{' '}
+          {Object.entries(pt.locationUnits)
+            .sort((a, b) => b[1] - a[1])
+            .map(([loc, qty]) => `${loc} ${qty}`)
+            .join(' · ')}
         </div>
       )}
     </div>
@@ -496,6 +501,7 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
   parts,
   sections,
   lines,
+  locations = [],
   notes,
   activeSection = '',
   isSectionLocked = false,
@@ -561,6 +567,14 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
     [isSectionLocked, lockedSectionName, lines]
   );
 
+  const scopedLocations = useMemo(
+    () =>
+      isSectionLocked && lockedSectionName
+        ? locations.filter((loc) => matchesSectionScope(loc.sectionNames, lockedSectionName))
+        : locations,
+    [isSectionLocked, lockedSectionName, locations]
+  );
+
   const visibleSnapshots = useMemo(() => {
     if (!isSectionLocked || !lockedSectionName) return savedSnapshots;
     const target = lockedSectionName.toLowerCase();
@@ -587,8 +601,7 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
         rejectedUnits: number;
         reworkUnits: number;
         unitCount: number;
-        beforeUnits: number;
-        afterUnits: number;
+        locationUnits: Record<string, number>;
         noteCount: number;
       }
     >();
@@ -600,16 +613,14 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
       const k = `${secName}__${n.modelId}__${n.partId}`;
       const rej = n.disposition === 'Rejected' ? n.affectedQty : 0;
       const rew = n.disposition === 'Rework' ? n.affectedQty : 0;
-      const bef = (n.stage ?? 'Before') === 'Before' ? n.affectedQty : 0;
-      const aft = (n.stage ?? 'Before') === 'After' ? n.affectedQty : 0;
+      const locName = (n.stage ?? 'Before').trim() || 'Unspecified';
 
       const cur = map.get(k);
       if (cur) {
         cur.rejectedUnits += rej;
         cur.reworkUnits += rew;
         cur.unitCount += n.affectedQty;
-        cur.beforeUnits += bef;
-        cur.afterUnits += aft;
+        cur.locationUnits[locName] = (cur.locationUnits[locName] ?? 0) + n.affectedQty;
         cur.noteCount += 1;
       } else {
         map.set(k, {
@@ -619,8 +630,7 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
           rejectedUnits: rej,
           reworkUnits: rew,
           unitCount: n.affectedQty,
-          beforeUnits: bef,
-          afterUnits: aft,
+          locationUnits: { [locName]: n.affectedQty },
           noteCount: 1,
         });
       }
@@ -651,8 +661,7 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
         rejectedUnits: it.rejectedUnits,
         reworkUnits: it.reworkUnits,
         unitCount: it.unitCount,
-        beforeUnits: it.beforeUnits,
-        afterUnits: it.afterUnits,
+        locationUnits: it.locationUnits,
         noteCount: it.noteCount,
         sharePercent,
         rejRatePct,
@@ -703,34 +712,35 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
   }, [chartDimension, combinedSectionModelPartData, summary]);
 
   const locationBreakdown = useMemo(() => {
-    let beforeRej = 0;
-    let beforeRew = 0;
-    let afterRej = 0;
-    let afterRew = 0;
+    const map = new Map<
+      string,
+      { name: string; rejected: number; rework: number; total: number }
+    >();
     for (const n of summary.filteredNotes) {
-      const stage = n.stage ?? 'Before';
-      if (stage === 'Before') {
-        if (n.disposition === 'Rejected') beforeRej += n.affectedQty;
-        else beforeRew += n.affectedQty;
-      } else {
-        if (n.disposition === 'Rejected') afterRej += n.affectedQty;
-        else afterRew += n.affectedQty;
-      }
+      const stage = (n.stage ?? 'Before').trim() || 'Unspecified';
+      const cur = map.get(stage) ?? { name: stage, rejected: 0, rework: 0, total: 0 };
+      if (n.disposition === 'Rejected') cur.rejected += n.affectedQty;
+      else cur.rework += n.affectedQty;
+      cur.total += n.affectedQty;
+      map.set(stage, cur);
     }
-    return {
-      beforeTotal: beforeRej + beforeRew,
-      beforeRej,
-      beforeRew,
-      afterTotal: afterRej + afterRew,
-      afterRej,
-      afterRew,
-    };
+    return Array.from(map.values()).sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
   }, [summary.filteredNotes]);
 
   const availablePartsForFilter = useMemo(() => {
     if (filter.modelId === 'ALL') return scopedParts;
     return scopedParts.filter((p) => p.compatibleModelIds.includes(filter.modelId));
   }, [scopedParts, filter.modelId]);
+
+  const allLocations = useMemo(() => {
+    const s = new Set<string>(
+      scopedLocations.length > 0 ? scopedLocations.map((loc) => loc.name) : ['Before', 'After']
+    );
+    for (const n of notes) {
+      if (n.stage?.trim()) s.add(n.stage.trim());
+    }
+    return Array.from(s);
+  }, [scopedLocations, notes]);
 
   const allLines = useMemo(() => {
     const s = new Set<string>(scopedLines.map((ln) => ln.name));
@@ -1124,9 +1134,12 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
               }
               className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
             >
-              <option value="ALL">All (Before &amp; After)</option>
-              <option value="Before">Before</option>
-              <option value="After">After</option>
+              <option value="ALL">All Locations</option>
+              {allLocations.map((loc) => (
+                <option key={loc} value={loc}>
+                  {loc}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -1397,41 +1410,42 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
               <div className="pb-4 md:pb-0 md:pr-6">
                 <div className="flex items-baseline justify-between gap-2 text-xs">
                   <span className="font-semibold text-slate-900">
-                    Location Split (Before vs After)
+                    Location Split
                   </span>
                   <span className="font-mono tabular-nums text-slate-600">
-                    Before {locationBreakdown.beforeTotal} · After {locationBreakdown.afterTotal}
+                    {locationBreakdown.length > 0
+                      ? locationBreakdown.map((item) => `${item.name} ${item.total}`).join(' · ')
+                      : 'No data'}
                   </span>
                 </div>
                 <div className="mt-2 flex h-2 w-full overflow-hidden rounded-full bg-slate-200">
-                  {summary.totalAffectedUnits > 0 && (
-                    <>
-                      <div
-                        className="h-full bg-blue-700"
-                        style={{
-                          width: `${Math.round(
-                            (locationBreakdown.beforeTotal / summary.totalAffectedUnits) * 100
-                          )}%`,
-                        }}
-                      />
-                      <div
-                        className="h-full bg-sky-400"
-                        style={{
-                          width: `${Math.round(
-                            (locationBreakdown.afterTotal / summary.totalAffectedUnits) * 100
-                          )}%`,
-                        }}
-                      />
-                    </>
-                  )}
+                  {summary.totalAffectedUnits > 0 &&
+                    locationBreakdown.map((item, idx) => {
+                      const barColors = [
+                        'bg-blue-700',
+                        'bg-sky-400',
+                        'bg-indigo-500',
+                        'bg-cyan-600',
+                        'bg-slate-500',
+                      ];
+                      return (
+                        <div
+                          key={item.name}
+                          className={`h-full ${barColors[idx % barColors.length]}`}
+                          style={{
+                            width: `${Math.round((item.total / summary.totalAffectedUnits) * 100)}%`,
+                          }}
+                          title={`${item.name}: ${item.total}`}
+                        />
+                      );
+                    })}
                 </div>
-                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-slate-600">
-                  <span>
-                    Before: Rej {locationBreakdown.beforeRej} · Rew {locationBreakdown.beforeRew}
-                  </span>
-                  <span>
-                    After: Rej {locationBreakdown.afterRej} · Rew {locationBreakdown.afterRew}
-                  </span>
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-slate-600">
+                  {locationBreakdown.map((item) => (
+                    <span key={item.name}>
+                      {item.name}: Rej {item.rejected} · Rew {item.rework}
+                    </span>
+                  ))}
                 </div>
               </div>
 

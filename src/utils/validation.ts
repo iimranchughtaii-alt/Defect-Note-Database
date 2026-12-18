@@ -1,6 +1,8 @@
 import {
+  DefectDescriptionSpec,
   DefectNote,
   DispositionType,
+  LocationSpec,
   PartSpec,
   ProductModel,
   ProductionLineSpec,
@@ -110,7 +112,7 @@ export function shouldIncludeLineInExport(
 }
 
 /**
- * Data Validation strictly for Line, Models, Parts, Stage (Before/After), Disposition, and Section Name.
+ * Data Validation strictly for Line, Models, Parts, Location, Defect Description, Disposition, and Section Name.
  */
 export function validateDefectEntry(
   draft: DefectEntryDraft,
@@ -118,7 +120,9 @@ export function validateDefectEntry(
   parts: PartSpec[],
   sections: ResponsibleSectionSpec[],
   lines: ProductionLineSpec[] = [],
-  lineEnabled = true
+  lineEnabled = true,
+  locations: LocationSpec[] = [],
+  defectDescriptions: DefectDescriptionSpec[] = []
 ): ValidationResult {
   const issues: ValidationIssue[] = [];
 
@@ -303,8 +307,45 @@ export function validateDefectEntry(
     }
   }
 
-  // 5. Location (Before / After)
-  if (draft.stage !== 'Before' && draft.stage !== 'After') {
+  // 5. Location Validation
+  const trimmedStage = (draft.stage ?? '').trim();
+  if (locations.length > 0) {
+    const matchedLocation = locations.find(
+      (loc) => loc.name.trim().toLowerCase() === trimmedStage.toLowerCase()
+    );
+    if (!trimmedStage) {
+      issues.push({
+        field: 'stage',
+        level: 'error',
+        ruleName: 'Location Validation',
+        message: 'Select a valid Location from the Models & Parts validation registry.',
+      });
+    } else if (!matchedLocation) {
+      issues.push({
+        field: 'stage',
+        level: 'error',
+        ruleName: 'Location Registry',
+        message: `Location "${trimmedStage}" is NOT in the validated Location list.`,
+      });
+    } else if (!matchedLocation.active) {
+      issues.push({
+        field: 'stage',
+        level: 'error',
+        ruleName: 'Location Active Status',
+        message: `Location "${matchedLocation.name}" is Inactive and blocked.`,
+      });
+    } else if (
+      draft.entrySection?.trim() &&
+      !matchesSectionScope(matchedLocation.sectionNames, draft.entrySection)
+    ) {
+      issues.push({
+        field: 'stage',
+        level: 'error',
+        ruleName: 'Section Location Scope',
+        message: `Location "${matchedLocation.name}" belongs to ${normalizeSectionNames(matchedLocation.sectionNames).join(', ')}, not "${draft.entrySection.trim()}".`,
+      });
+    }
+  } else if (trimmedStage !== 'Before' && trimmedStage !== 'After') {
     issues.push({
       field: 'stage',
       level: 'error',
@@ -324,13 +365,51 @@ export function validateDefectEntry(
     });
   }
 
-  // 7. Defect Description Check
-  if (draft.dispositionReason.trim().length < 2) {
+  // 7. Defect Description Validation
+  const trimmedReason = draft.dispositionReason.trim();
+  const matchedDescription = defectDescriptions.find(
+    (d) => d.name.trim().toLowerCase() === trimmedReason.toLowerCase()
+  );
+  if (!trimmedReason) {
     issues.push({
       field: 'dispositionReason',
       level: 'error',
-      ruleName: `${draft.disposition} Defect`,
-      message: `Enter the defect description for ${draft.disposition.toLowerCase()}.`,
+      ruleName: 'Defect Description Validation',
+      message:
+        defectDescriptions.length === 0
+          ? 'No Defect Descriptions added yet. Add one in the Models & Parts tab first.'
+          : 'Select a valid Defect Description from the Models & Parts registry.',
+    });
+  } else if (defectDescriptions.length === 0) {
+    issues.push({
+      field: 'dispositionReason',
+      level: 'error',
+      ruleName: 'Defect Description Validation',
+      message: 'No Defect Descriptions added yet. Add one in the Models & Parts tab first.',
+    });
+  } else if (!matchedDescription) {
+    issues.push({
+      field: 'dispositionReason',
+      level: 'error',
+      ruleName: 'Defect Description Registry',
+      message: `Defect Description "${trimmedReason}" is NOT in the validated Defect Description list.`,
+    });
+  } else if (!matchedDescription.active) {
+    issues.push({
+      field: 'dispositionReason',
+      level: 'error',
+      ruleName: 'Defect Description Active Status',
+      message: `Defect Description "${matchedDescription.name}" is Inactive and blocked.`,
+    });
+  } else if (
+    draft.entrySection?.trim() &&
+    !matchesSectionScope(matchedDescription.sectionNames, draft.entrySection)
+  ) {
+    issues.push({
+      field: 'dispositionReason',
+      level: 'error',
+      ruleName: 'Section Defect Description Scope',
+      message: `Defect Description "${matchedDescription.name}" belongs to ${normalizeSectionNames(matchedDescription.sectionNames).join(', ')}, not "${draft.entrySection.trim()}".`,
     });
   }
 
@@ -346,7 +425,9 @@ export function auditSavedNote(
   parts: PartSpec[],
   sections: ResponsibleSectionSpec[],
   lines: ProductionLineSpec[] = [],
-  lineEnabled = true
+  lineEnabled = true,
+  locations: LocationSpec[] = [],
+  defectDescriptions: DefectDescriptionSpec[] = []
 ): ValidationResult {
   return validateDefectEntry(
     {
@@ -365,6 +446,8 @@ export function auditSavedNote(
     parts,
     sections,
     lines,
-    lineEnabled
+    lineEnabled,
+    locations,
+    defectDescriptions
   );
 }

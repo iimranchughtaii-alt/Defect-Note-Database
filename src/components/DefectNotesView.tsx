@@ -1,12 +1,15 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
   ChevronRight,
   ClipboardCheck,
   Clock,
+  Copy,
   FileSpreadsheet,
   Filter,
+  Layers,
+  LayoutGrid,
   Minus,
   Pencil,
   Plus,
@@ -22,8 +25,10 @@ import {
   ChangeRequestProposedNote,
   ChangeRequestSpec,
   ChangeRequestType,
+  DefectDescriptionSpec,
   DefectNote,
   DispositionType,
+  LocationSpec,
   PartSpec,
   ProductModel,
   ProductionLineSpec,
@@ -31,6 +36,7 @@ import {
   SecuritySettings,
   StageType,
 } from '../types/qc';
+import { INITIAL_LOCATIONS } from '../data/seedData';
 import {
   DefectEntryDraft,
   matchesSectionScope,
@@ -45,16 +51,20 @@ interface DefectNotesViewProps {
   parts: PartSpec[];
   sections: ResponsibleSectionSpec[];
   lines: ProductionLineSpec[];
+  locations?: LocationSpec[];
+  defectDescriptions?: DefectDescriptionSpec[];
   notes: DefectNote[];
   nextDefectCode: string;
   activeSection: string;
   isSectionLocked?: boolean;
+  floorSectionTab?: 'entry' | 'ledger';
   sectionAccounts?: SectionAccountSpec[];
   security: SecuritySettings;
   currentUserUid?: string;
   currentInspectorName?: string;
   changeRequests?: ChangeRequestSpec[];
   onAddNote: (note: DefectNote) => void;
+  onAddNotesBatch?: (notes: DefectNote[]) => void;
   onUpdateNote: (id: string, patch: Partial<DefectNote>) => void;
   onDeleteNote: (id: string) => void;
   onDeleteNotes: (ids: string[]) => void;
@@ -69,6 +79,36 @@ interface DefectNotesViewProps {
   onNotify?: (title: string, message?: string, type?: 'success' | 'error') => void;
 }
 
+interface MultiEntryRow {
+  modelId: string;
+  partId: string;
+  affectedQty: string;
+  responsibleSection: string;
+  dispositionReason: string;
+}
+
+const MULTI_ENTRY_ROW_COUNT = 10;
+
+function createEmptyMultiRows(): MultiEntryRow[] {
+  return Array.from({ length: MULTI_ENTRY_ROW_COUNT }, () => ({
+    modelId: '',
+    partId: '',
+    affectedQty: '',
+    responsibleSection: '',
+    dispositionReason: '',
+  }));
+}
+
+function isMultiRowStarted(row: MultiEntryRow): boolean {
+  return Boolean(
+    row.modelId ||
+      row.partId ||
+      row.affectedQty.trim() ||
+      row.responsibleSection.trim() ||
+      row.dispositionReason.trim()
+  );
+}
+
 function getDispositionTextColor(disposition: DispositionType): string {
   return disposition === 'Rejected'
     ? 'text-red-700 font-semibold'
@@ -80,16 +120,20 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   parts,
   sections,
   lines,
+  locations = [],
+  defectDescriptions = [],
   notes,
   nextDefectCode,
   activeSection,
   isSectionLocked = false,
+  floorSectionTab,
   sectionAccounts = [],
   security,
   currentUserUid,
   currentInspectorName = '',
   changeRequests = [],
   onAddNote,
+  onAddNotesBatch,
   onUpdateNote,
   onDeleteNote,
   onDeleteNotes,
@@ -115,8 +159,100 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   const [showAllPartsForTest, setShowAllPartsForTest] = useState(false);
   const [showInactiveLinesForTest, setShowInactiveLinesForTest] = useState(false);
   const [showInactiveSectionsForTest, setShowInactiveSectionsForTest] = useState(false);
+  const [showInactiveLocationsForTest, setShowInactiveLocationsForTest] = useState(false);
+  const [showInactiveDefectDescriptionsForTest, setShowInactiveDefectDescriptionsForTest] =
+    useState(false);
   const [submittedAttempt, setSubmittedAttempt] = useState(false);
   const [saveBanner, setSaveBanner] = useState<string | null>(null);
+
+  // Entry mode: Single Entry vs Multiple Entry (10 Rows)
+  const [entryMode, setEntryMode] = useState<'single' | 'multiple'>('single');
+  const [multiLayout, setMultiLayout] = useState<'cards' | 'sheet'>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 768 ? 'cards' : 'sheet'
+  );
+  const [showAllMultiRows, setShowAllMultiRows] = useState(false);
+  const [multiRows, setMultiRows] = useState<MultiEntryRow[]>(() => createEmptyMultiRows());
+  const [multiSubmittedAttempt, setMultiSubmittedAttempt] = useState(false);
+
+  type MultiColKey = 'model' | 'part' | 'qty' | 'section' | 'reason';
+  const multiGridRef = useRef<HTMLDivElement | null>(null);
+  const multiSaveBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const focusMultiCell = (rowIndex: number, col: MultiColKey) => {
+    if (rowIndex < 0) return;
+    if (rowIndex >= MULTI_ENTRY_ROW_COUNT) {
+      multiSaveBtnRef.current?.focus();
+      multiSaveBtnRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      return;
+    }
+    const target = multiGridRef.current?.querySelector<HTMLElement>(
+      `[data-multi-row="${rowIndex}"][data-multi-col="${col}"]`
+    );
+    if (!target) return;
+    target.focus();
+    target.scrollIntoView({
+      behavior: 'smooth',
+      block: 'nearest',
+      inline: col === 'model' ? 'start' : 'nearest',
+    });
+    if (target instanceof HTMLInputElement) {
+      target.select?.();
+    }
+  };
+
+  const advanceMultiToNextRow = (rowIndex: number, col: MultiColKey) => {
+    if (rowIndex + 1 >= MULTI_ENTRY_ROW_COUNT) {
+      focusMultiCell(MULTI_ENTRY_ROW_COUNT, col);
+      return;
+    }
+    const nextRowHasModel = Boolean(multiRows[rowIndex + 1]?.modelId);
+    const nextCol: MultiColKey =
+      col === 'reason'
+        ? nextRowHasModel
+          ? 'reason'
+          : 'model'
+        : nextRowHasModel
+          ? 'qty'
+          : dispositionReason.trim()
+            ? 'model'
+            : 'qty';
+    focusMultiCell(rowIndex + 1, nextCol);
+  };
+
+  const isEnterKeyEvent = (e: React.KeyboardEvent<HTMLElement>): boolean =>
+    e.key === 'Enter' ||
+    e.code === 'Enter' ||
+    e.code === 'NumpadEnter' ||
+    e.keyCode === 13 ||
+    e.which === 13;
+
+  const handleMultiCellKeyDown = (
+    e: React.KeyboardEvent<HTMLElement>,
+    rowIndex: number,
+    col: MultiColKey
+  ) => {
+    if (isEnterKeyEvent(e) && !e.shiftKey && (col === 'qty' || col === 'reason')) {
+      e.preventDefault();
+      e.stopPropagation();
+      advanceMultiToNextRow(rowIndex, col);
+      return;
+    }
+
+    if (col !== 'qty' && e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (rowIndex + 1 < MULTI_ENTRY_ROW_COUNT) {
+        focusMultiCell(rowIndex + 1, col);
+      }
+      return;
+    }
+
+    if (col !== 'qty' && e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (rowIndex - 1 >= 0) {
+        focusMultiCell(rowIndex - 1, col);
+      }
+    }
+  };
 
   // Mobile switcher (floor users only)
   const [mobileMode, setMobileMode] = useState<'entry' | 'log'>(() =>
@@ -177,14 +313,20 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
 
-  // Validation-aware Search Window for Line, Model, Part & Responsible Section
+  // Validation-aware Search Window for Line, Location, Model, Part, Section & Defect Description
   const [searchPickerMode, setSearchPickerMode] = useState<
-    'model' | 'part' | 'line' | 'section' | null
+    'model' | 'part' | 'line' | 'section' | 'location' | 'defectDescription' | null
   >(null);
+  const [activeMultiRowIndex, setActiveMultiRowIndex] = useState<number | null>(null);
   const [pickerSearchQuery, setPickerSearchQuery] = useState('');
   const [pickerSectionFilter, setPickerSectionFilter] = useState<string>('ALL');
 
   const effectiveEntrySection = isSectionLocked ? activeSection.trim() : '';
+
+  const effectiveCatalogLocations = useMemo(
+    () => (locations.length > 0 ? locations : INITIAL_LOCATIONS),
+    [locations]
+  );
 
   const pickerAvailableSections = useMemo(() => {
     const set = new Set<string>();
@@ -212,8 +354,27 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
         set.add(sec);
       }
     }
+    for (const loc of effectiveCatalogLocations) {
+      for (const sec of normalizeSectionNames(loc.sectionNames)) {
+        set.add(sec);
+      }
+    }
+    for (const desc of defectDescriptions) {
+      for (const sec of normalizeSectionNames(desc.sectionNames)) {
+        set.add(sec);
+      }
+    }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [activeSection, sectionAccounts, models, parts, lines, sections]);
+  }, [
+    activeSection,
+    sectionAccounts,
+    models,
+    parts,
+    lines,
+    sections,
+    effectiveCatalogLocations,
+    defectDescriptions,
+  ]);
 
   const visibleModels = useMemo(
     () => models.filter((m) => matchesSectionScope(m.sectionNames, effectiveEntrySection)),
@@ -249,9 +410,56 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     );
   }, [sections, showInactiveSectionsForTest, effectiveEntrySection]);
 
+  const visibleLocations = useMemo(() => {
+    if (showInactiveLocationsForTest) return effectiveCatalogLocations;
+    return effectiveCatalogLocations.filter(
+      (loc) => loc.active && matchesSectionScope(loc.sectionNames, effectiveEntrySection)
+    );
+  }, [effectiveCatalogLocations, showInactiveLocationsForTest, effectiveEntrySection]);
+
+  const visibleDefectDescriptions = useMemo(() => {
+    if (showInactiveDefectDescriptionsForTest) return defectDescriptions;
+    return defectDescriptions.filter(
+      (d) => d.active && matchesSectionScope(d.sectionNames, effectiveEntrySection)
+    );
+  }, [defectDescriptions, showInactiveDefectDescriptionsForTest, effectiveEntrySection]);
+
+  const selectedDefectDescription = useMemo(
+    () =>
+      defectDescriptions.find(
+        (d) => d.name.trim().toLowerCase() === dispositionReason.trim().toLowerCase()
+      ),
+    [defectDescriptions, dispositionReason]
+  );
+
+  const getDefaultLocationName = (): string => {
+    const activeScoped = effectiveCatalogLocations.filter(
+      (loc) => loc.active && matchesSectionScope(loc.sectionNames, effectiveEntrySection)
+    );
+    const beforeLoc = activeScoped.find((loc) => loc.name.toLowerCase() === 'before');
+    return beforeLoc?.name ?? activeScoped[0]?.name ?? '';
+  };
+
   const selectedPart = useMemo(
     () => parts.find((p) => p.id === partId),
     [parts, partId]
+  );
+
+  const pickerModelId =
+    activeMultiRowIndex !== null ? (multiRows[activeMultiRowIndex]?.modelId ?? '') : modelId;
+  const pickerPartId =
+    activeMultiRowIndex !== null ? (multiRows[activeMultiRowIndex]?.partId ?? '') : partId;
+  const pickerResponsibleSection =
+    activeMultiRowIndex !== null
+      ? (multiRows[activeMultiRowIndex]?.responsibleSection ?? '')
+      : responsibleSection;
+  const pickerDefectDescription =
+    activeMultiRowIndex !== null
+      ? (multiRows[activeMultiRowIndex]?.dispositionReason ?? '')
+      : dispositionReason;
+  const pickerSelectedModel = useMemo(
+    () => models.find((m) => m.id === pickerModelId),
+    [models, pickerModelId]
   );
 
   useEffect(() => {
@@ -282,7 +490,37 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
         setResponsibleSection('');
       }
     }
-  }, [effectiveEntrySection, modelId, partId, line, responsibleSection, models, parts, lines, sections]);
+    if (stage.trim()) {
+      const loc = effectiveCatalogLocations.find(
+        (x) => x.name.toLowerCase() === stage.trim().toLowerCase()
+      );
+      if (loc && !matchesSectionScope(loc.sectionNames, effectiveEntrySection)) {
+        setStage(getDefaultLocationName());
+      }
+    }
+    if (dispositionReason.trim() && defectDescriptions.length > 0) {
+      const desc = defectDescriptions.find(
+        (d) => d.name.toLowerCase() === dispositionReason.trim().toLowerCase()
+      );
+      if (desc && !matchesSectionScope(desc.sectionNames, effectiveEntrySection)) {
+        setDispositionReason('');
+      }
+    }
+  }, [
+    effectiveEntrySection,
+    modelId,
+    partId,
+    line,
+    responsibleSection,
+    stage,
+    dispositionReason,
+    models,
+    parts,
+    lines,
+    sections,
+    effectiveCatalogLocations,
+    defectDescriptions,
+  ]);
 
   const isLineEnabled = security.lineEnabled !== false;
 
@@ -301,8 +539,18 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
   };
 
   const validation = useMemo(
-    () => validateDefectEntry(draft, models, parts, sections, lines, isLineEnabled),
-    [draft, models, parts, sections, lines, isLineEnabled]
+    () =>
+      validateDefectEntry(
+        draft,
+        models,
+        parts,
+        sections,
+        lines,
+        isLineEnabled,
+        locations,
+        defectDescriptions
+      ),
+    [draft, models, parts, sections, lines, isLineEnabled, locations, defectDescriptions]
   );
 
   const fieldIssueMap = useMemo(() => {
@@ -315,11 +563,38 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     return map;
   }, [validation.issues]);
 
-  const handleModelChange = (newModelId: string) => {
+  useEffect(() => {
+    if (isLineEnabled && visibleLines.length === 1 && !line.trim()) {
+      setLine(visibleLines[0].name);
+    }
+  }, [isLineEnabled, visibleLines, line]);
+
+  useEffect(() => {
+    const activeScoped = effectiveCatalogLocations.filter(
+      (loc) => loc.active && matchesSectionScope(loc.sectionNames, effectiveEntrySection)
+    );
+    if (activeScoped.length === 0) return;
+    if (!stage.trim()) {
+      const beforeLoc = activeScoped.find((loc) => loc.name.toLowerCase() === 'before');
+      setStage(beforeLoc?.name ?? activeScoped[0].name);
+      return;
+    }
+    if (!showInactiveLocationsForTest) {
+      const matched = activeScoped.some(
+        (loc) => loc.name.toLowerCase() === stage.trim().toLowerCase()
+      );
+      if (!matched) {
+        const beforeLoc = activeScoped.find((loc) => loc.name.toLowerCase() === 'before');
+        setStage(beforeLoc?.name ?? activeScoped[0].name);
+      }
+    }
+  }, [effectiveCatalogLocations, effectiveEntrySection, stage, showInactiveLocationsForTest]);
+
+  const handleModelChange = (newModelId: string): 'auto_part' | 'needs_part' | 'cleared' => {
     setModelId(newModelId);
     if (!newModelId) {
       if (!showAllPartsForTest) setPartId('');
-      return;
+      return 'cleared';
     }
     const matchingParts = parts.filter(
       (p) =>
@@ -327,9 +602,15 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
         matchesSectionScope(p.sectionNames, effectiveEntrySection) &&
         p.compatibleModelIds.includes(newModelId)
     );
+    if (matchingParts.length === 1) {
+      setPartId(matchingParts[0].id);
+      return 'auto_part';
+    }
     if (!showAllPartsForTest && partId && !matchingParts.some((p) => p.id === partId)) {
       setPartId('');
+      return matchingParts.length > 1 ? 'needs_part' : 'auto_part';
     }
+    return partId ? 'auto_part' : matchingParts.length > 1 ? 'needs_part' : 'auto_part';
   };
 
   const handlePartChange = (newPartId: string) => {
@@ -343,7 +624,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     setLine('');
     setModelId('');
     setPartId('');
-    setStage('Before');
+    setStage(getDefaultLocationName() || 'Before');
     setDisposition('Rejected');
     setAffectedQty('');
     setDispositionReason('');
@@ -366,6 +647,235 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       responsibleSection
   );
 
+  const hasMultiDraftInput = useMemo(
+    () => Boolean(line || dispositionReason.trim() || multiRows.some(isMultiRowStarted)),
+    [line, dispositionReason, multiRows]
+  );
+
+  const handleResetMultiForm = () => {
+    setInspectionDate(new Date().toISOString().slice(0, 10));
+    setLine('');
+    setStage(getDefaultLocationName() || 'Before');
+    setDisposition('Rejected');
+    setDispositionReason('');
+    setMultiRows(createEmptyMultiRows());
+    setMultiSubmittedAttempt(false);
+  };
+
+  const handleMultiRowModelChange = (
+    rowIndex: number,
+    newModelId: string
+  ): 'auto_part' | 'needs_part' | 'cleared' => {
+    if (!newModelId) {
+      setMultiRows((prev) =>
+        prev.map((row, idx) =>
+          idx !== rowIndex
+            ? row
+            : {
+                ...row,
+                modelId: '',
+                partId: showAllPartsForTest ? row.partId : '',
+              }
+        )
+      );
+      return 'cleared';
+    }
+    const matchingParts = parts.filter(
+      (p) =>
+        p.active &&
+        matchesSectionScope(p.sectionNames, effectiveEntrySection) &&
+        p.compatibleModelIds.includes(newModelId)
+    );
+    const existingRowPartId = multiRows[rowIndex]?.partId ?? '';
+    const keepPart =
+      showAllPartsForTest ||
+      (Boolean(existingRowPartId) && matchingParts.some((p) => p.id === existingRowPartId));
+    const nextPartId =
+      matchingParts.length === 1
+        ? matchingParts[0].id
+        : keepPart
+          ? existingRowPartId
+          : '';
+
+    setMultiRows((prev) =>
+      prev.map((row, idx) =>
+        idx !== rowIndex
+          ? row
+          : {
+              ...row,
+              modelId: newModelId,
+              partId: nextPartId,
+            }
+      )
+    );
+    return nextPartId ? 'auto_part' : matchingParts.length > 1 ? 'needs_part' : 'auto_part';
+  };
+
+  const handleCopyPrevMultiRow = (rowIndex: number) => {
+    if (rowIndex <= 0) return;
+    const prevRow = multiRows[rowIndex - 1];
+    if (!prevRow || !isMultiRowStarted(prevRow)) return;
+    setMultiRows((prev) =>
+      prev.map((row, idx) =>
+        idx === rowIndex
+          ? {
+              ...row,
+              modelId: prevRow.modelId,
+              partId: prevRow.partId,
+              responsibleSection: prevRow.responsibleSection,
+              dispositionReason: prevRow.dispositionReason,
+            }
+          : row
+      )
+    );
+    window.setTimeout(() => focusMultiCell(rowIndex, 'qty'), 40);
+  };
+
+  const handleMultiRowFieldChange = (
+    rowIndex: number,
+    field: keyof MultiEntryRow,
+    value: string
+  ) => {
+    setMultiRows((prev) =>
+      prev.map((row, idx) => (idx === rowIndex ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const handleClearMultiRow = (rowIndex: number) => {
+    setMultiRows((prev) =>
+      prev.map((row, idx) =>
+        idx === rowIndex
+          ? {
+              modelId: '',
+              partId: '',
+              affectedQty: '',
+              responsibleSection: '',
+              dispositionReason: '',
+            }
+          : row
+      )
+    );
+  };
+
+  const multiRowValidations = useMemo(() => {
+    return multiRows.map((row, index) => {
+      const active = isMultiRowStarted(row);
+      const effectiveReason = row.dispositionReason.trim() || dispositionReason.trim();
+      const rowDraft: DefectEntryDraft = {
+        defectCode: autoDefectCode,
+        inspectionDate,
+        ...(effectiveEntrySection ? { entrySection: effectiveEntrySection } : {}),
+        ...(isLineEnabled ? { line } : {}),
+        modelId: row.modelId,
+        partId: row.partId,
+        stage,
+        disposition,
+        affectedQty: row.affectedQty,
+        dispositionReason: effectiveReason,
+        responsibleSection: row.responsibleSection,
+      };
+      const result = active
+        ? validateDefectEntry(
+            rowDraft,
+            models,
+            parts,
+            sections,
+            lines,
+            isLineEnabled,
+            locations,
+            defectDescriptions
+          )
+        : { isValid: true, issues: [] };
+      return {
+        index,
+        active,
+        effectiveReason,
+        result,
+      };
+    });
+  }, [
+    multiRows,
+    dispositionReason,
+    autoDefectCode,
+    inspectionDate,
+    effectiveEntrySection,
+    isLineEnabled,
+    line,
+    stage,
+    disposition,
+    models,
+    parts,
+    sections,
+    lines,
+    locations,
+    defectDescriptions,
+  ]);
+
+  const activeMultiRowCount = useMemo(
+    () => multiRowValidations.filter((r) => r.active).length,
+    [multiRowValidations]
+  );
+
+  const validMultiRowCount = useMemo(
+    () => multiRowValidations.filter((r) => r.active && r.result.isValid).length,
+    [multiRowValidations]
+  );
+
+  const multiHeaderIssues = useMemo(() => {
+    const headerDraft: DefectEntryDraft = {
+      defectCode: autoDefectCode,
+      inspectionDate,
+      ...(effectiveEntrySection ? { entrySection: effectiveEntrySection } : {}),
+      ...(isLineEnabled ? { line } : {}),
+      modelId: models[0]?.id ?? 'placeholder',
+      partId: parts[0]?.id ?? 'placeholder',
+      stage,
+      disposition,
+      affectedQty: 1,
+      dispositionReason: defectDescriptions[0]?.name ?? 'Batch Check',
+      responsibleSection: sections[0]?.name ?? 'placeholder',
+    };
+    const res = validateDefectEntry(
+      headerDraft,
+      models,
+      parts,
+      sections,
+      lines,
+      isLineEnabled,
+      locations,
+      defectDescriptions
+    );
+    return res.issues.filter(
+      (issue) =>
+        issue.field === 'inspectionDate' ||
+        issue.field === 'line' ||
+        issue.field === 'defectCode' ||
+        issue.field === 'stage'
+    );
+  }, [
+    autoDefectCode,
+    inspectionDate,
+    effectiveEntrySection,
+    isLineEnabled,
+    line,
+    stage,
+    disposition,
+    models,
+    parts,
+    sections,
+    lines,
+    locations,
+    defectDescriptions,
+  ]);
+
+  const multiHasValidationErrors = useMemo(
+    () =>
+      activeMultiRowCount === 0 ||
+      multiHeaderIssues.length > 0 ||
+      multiRowValidations.some((r) => r.active && !r.result.isValid),
+    [activeMultiRowCount, multiHeaderIssues, multiRowValidations]
+  );
+
   const entryProgress = useMemo(() => {
     const checks = [
       Boolean(inspectionDate.trim()),
@@ -373,7 +883,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       Boolean(modelId) && !fieldIssueMap.has('modelId'),
       Boolean(partId) && !fieldIssueMap.has('partId'),
       Number.isInteger(Number(affectedQty)) && Number(affectedQty) >= 1,
-      dispositionReason.trim().length >= 2,
+      dispositionReason.trim().length >= 2 && !fieldIssueMap.has('dispositionReason'),
       Boolean(responsibleSection.trim()) && !fieldIssueMap.has('responsibleSection'),
     ];
     const completed = checks.filter(Boolean).length;
@@ -415,6 +925,27 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     return list;
   }, [notes, models, effectiveEntrySection]);
 
+  const recentPartPicks = useMemo(() => {
+    const seen = new Set<string>();
+    const list: PartSpec[] = [];
+    for (const n of notes) {
+      if (seen.has(n.partId)) continue;
+      const p = parts.find(
+        (x) =>
+          x.id === n.partId &&
+          x.active &&
+          matchesSectionScope(x.sectionNames, effectiveEntrySection) &&
+          (!modelId || x.compatibleModelIds.includes(modelId))
+      );
+      if (p) {
+        seen.add(p.id);
+        list.push(p);
+      }
+      if (list.length >= 3) break;
+    }
+    return list;
+  }, [notes, parts, effectiveEntrySection, modelId]);
+
   const recentSectionPicks = useMemo(() => {
     const seen = new Set<string>();
     const list: ResponsibleSectionSpec[] = [];
@@ -442,14 +973,20 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     for (const n of notes) {
       const reason = n.dispositionReason.trim();
       const key = reason.toLowerCase();
-      if (reason.length >= 2 && !seen.has(key)) {
-        seen.add(key);
-        list.push(reason);
-      }
+      if (reason.length < 2 || seen.has(key)) continue;
+      const matched = defectDescriptions.find(
+        (d) =>
+          d.active &&
+          d.name.trim().toLowerCase() === key &&
+          matchesSectionScope(d.sectionNames, effectiveEntrySection)
+      );
+      if (!matched) continue;
+      seen.add(key);
+      list.push(matched.name);
       if (list.length >= 3) break;
     }
     return list;
-  }, [notes]);
+  }, [notes, defectDescriptions, effectiveEntrySection]);
 
   const handleFillSample = () => {
     const m =
@@ -480,17 +1017,163 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       parts.find((x) => x.active && matchesSectionScope(x.sectionNames, effectiveEntrySection));
     const sec = visibleSections.find((s) => s.active) ?? visibleSections[0];
     const ln = visibleLines.find((l) => l.active) ?? visibleLines[0];
+    const sampleDesc =
+      defectDescriptions.find(
+        (d) => d.active && matchesSectionScope(d.sectionNames, effectiveEntrySection)
+      )?.name ?? '';
 
     setInspectionDate(new Date().toISOString().slice(0, 10));
     if (ln) setLine(ln.name);
     setModelId(m.id);
     if (p) setPartId(p.id);
-    setStage('Before');
+    setStage(getDefaultLocationName() || 'Before');
     setDisposition('Rejected');
     setAffectedQty('3');
-    setDispositionReason('Dimension out of tolerance — rejected');
+    setDispositionReason(sampleDesc);
     if (sec) setResponsibleSection(sec.name);
     setSubmittedAttempt(false);
+  };
+
+  const handleFillMultiSample = () => {
+    const activeModels = visibleModels.filter((x) => x.status === 'Active');
+    const poolModels = activeModels.length > 0 ? activeModels : visibleModels;
+    const sec = visibleSections.find((s) => s.active) ?? visibleSections[0];
+    const ln = visibleLines.find((l) => l.active) ?? visibleLines[0];
+
+    if (poolModels.length === 0) {
+      onNotify?.(
+        'Add Model & Part First',
+        effectiveEntrySection
+          ? `Open Validation to add Models and Parts for ${effectiveEntrySection}.`
+          : 'Open the Validation tab to add Models and Parts.',
+        'error'
+      );
+      return;
+    }
+
+    const nextRows = createEmptyMultiRows();
+    const fillCount = Math.min(3, MULTI_ENTRY_ROW_COUNT);
+    for (let i = 0; i < fillCount; i += 1) {
+      const m = poolModels[i % poolModels.length];
+      const compatible = parts.filter(
+        (p) =>
+          p.active &&
+          matchesSectionScope(p.sectionNames, effectiveEntrySection) &&
+          p.compatibleModelIds.includes(m.id)
+      );
+      const p =
+        compatible[i % Math.max(1, compatible.length)] ??
+        compatible[0] ??
+        parts.find((x) => x.active && matchesSectionScope(x.sectionNames, effectiveEntrySection));
+      nextRows[i] = {
+        modelId: m.id,
+        partId: p?.id ?? '',
+        affectedQty: String(i + 1),
+        responsibleSection: visibleSections[i % Math.max(1, visibleSections.length)]?.name ?? sec?.name ?? '',
+        dispositionReason: '',
+      };
+    }
+
+    const sampleDesc =
+      defectDescriptions.find(
+        (d) => d.active && matchesSectionScope(d.sectionNames, effectiveEntrySection)
+      )?.name ?? '';
+
+    setInspectionDate(new Date().toISOString().slice(0, 10));
+    if (ln) setLine(ln.name);
+    setStage(getDefaultLocationName() || 'Before');
+    setDisposition('Rejected');
+    setDispositionReason(sampleDesc);
+    setMultiRows(nextRows);
+    setMultiSubmittedAttempt(false);
+  };
+
+  const handleMultiSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSectionLocked) {
+      onNotify?.(
+        'Entry Restricted',
+        'Super Admin and Main Office Cloud cannot enter defect notes. Entry is only for Floor Users.',
+        'error'
+      );
+      return;
+    }
+    setMultiSubmittedAttempt(true);
+
+    if (activeMultiRowCount === 0) {
+      onNotify?.(
+        'No Rows Filled',
+        'Fill at least 1 row with Model, Part, Qty, and Responsible Section before saving.',
+        'error'
+      );
+      return;
+    }
+
+    if (multiHeaderIssues.length > 0) {
+      onNotify?.(
+        'Check Header Fields',
+        multiHeaderIssues[0]?.message ?? 'Please check Date and Line before saving.',
+        'error'
+      );
+      return;
+    }
+
+    const invalidRow = multiRowValidations.find((r) => r.active && !r.result.isValid);
+    if (invalidRow) {
+      onNotify?.(
+        `Check Row ${invalidRow.index + 1}`,
+        invalidRow.result.issues[0]?.message ?? `Row ${invalidRow.index + 1} has incomplete fields.`,
+        'error'
+      );
+      return;
+    }
+
+    const baseStamp = Date.now().toString().slice(-6);
+    const createdIso = new Date().toISOString();
+    const normalizedCode = autoDefectCode;
+    const notesToSave: DefectNote[] = multiRowValidations
+      .filter((r) => r.active && r.result.isValid)
+      .map((entry, idx) => {
+        const row = multiRows[entry.index];
+        return {
+          id: `qcn-${baseStamp}-r${entry.index + 1}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+          createdAt: createdIso,
+          ...(normalizedCode ? { defectCode: normalizedCode } : {}),
+          inspectionDate,
+          sectionName: activeSection.trim(),
+          ...(isLineEnabled && line.trim() ? { line: line.trim() } : {}),
+          modelId: row.modelId,
+          partId: row.partId,
+          stage,
+          disposition,
+          affectedQty: Number(row.affectedQty),
+          dispositionReason: entry.effectiveReason,
+          responsibleSection: row.responsibleSection.trim(),
+        };
+      });
+
+    if (notesToSave.length === 0) return;
+
+    if (onAddNotesBatch) {
+      onAddNotesBatch(notesToSave);
+    } else {
+      for (const note of notesToSave) {
+        onAddNote(note);
+      }
+    }
+
+    const totalQtySaved = notesToSave.reduce((sum, n) => sum + n.affectedQty, 0);
+    // Keep current Line sticky for consecutive shift entries unless no longer active
+    setDispositionReason('');
+    setMultiRows(createEmptyMultiRows());
+    setMultiSubmittedAttempt(false);
+
+    const codePrefix = normalizedCode ? `#${normalizedCode} · ` : '';
+    const lineSegment = notesToSave[0]?.line ? `${notesToSave[0].line} · ` : '';
+    const summaryText = `${codePrefix}${lineSegment}${notesToSave.length} rows saved (${totalQtySaved} total qty) · ${stage} · ${disposition}`;
+    setSaveBanner(`Saved ${summaryText}`);
+    onNotify?.(`${notesToSave.length} Entries Saved!`, summaryText, 'success');
+    window.setTimeout(() => setSaveBanner(null), 5000);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -533,7 +1216,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     };
 
     onAddNote(newNote);
-    setLine('');
+    // Keep current Line sticky for fast consecutive entries on the same floor line
     setModelId('');
     setPartId('');
     setAffectedQty('');
@@ -574,6 +1257,18 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     }
     return Array.from(set);
   }, [sections, notes, effectiveEntrySection]);
+
+  const allLocationsInUse = useMemo(() => {
+    const set = new Set<string>(
+      effectiveCatalogLocations
+        .filter((loc) => matchesSectionScope(loc.sectionNames, effectiveEntrySection))
+        .map((loc) => loc.name)
+    );
+    for (const n of notes) {
+      if (n.stage) set.add(n.stage);
+    }
+    return Array.from(set);
+  }, [effectiveCatalogLocations, notes, effectiveEntrySection]);
 
   const allEntrySections = useMemo(() => {
     const set = new Set<string>();
@@ -864,6 +1559,26 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
     [sections, editSectionName, editSection]
   );
 
+  const editCompatibleLocations = useMemo(
+    () =>
+      effectiveCatalogLocations.filter(
+        (loc) =>
+          (loc.active && matchesSectionScope(loc.sectionNames, editSectionName.trim())) ||
+          loc.name.trim().toLowerCase() === editStage.trim().toLowerCase()
+      ),
+    [effectiveCatalogLocations, editSectionName, editStage]
+  );
+
+  const editCompatibleDefectDescriptions = useMemo(
+    () =>
+      defectDescriptions.filter(
+        (d) =>
+          (d.active && matchesSectionScope(d.sectionNames, editSectionName.trim())) ||
+          d.name.trim().toLowerCase() === editReason.trim().toLowerCase()
+      ),
+    [defectDescriptions, editSectionName, editReason]
+  );
+
   const editCompatibleModels = useMemo(
     () =>
       models.filter(
@@ -931,7 +1646,9 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
       parts,
       sections,
       lines,
-      editLineEnabled
+      editLineEnabled,
+      locations,
+      defectDescriptions
     );
     if (!result.isValid) {
       setEditValidationError(result.issues[0]?.message ?? 'Please fix validation errors.');
@@ -1298,8 +2015,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Mobile switcher (floor users only) */}
-      {isSectionLocked && (
+      {/* Mobile switcher (only when Entry & Ledger share one tab) */}
+      {isSectionLocked && !floorSectionTab && (
         <div className="flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1 xl:hidden">
           <button
             type="button"
@@ -1344,24 +2061,34 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
 
       <div
         className={
-          isSectionLocked
-            ? 'grid grid-cols-1 gap-6 xl:grid-cols-[460px_1fr] xl:items-start'
+          isSectionLocked && !floorSectionTab
+            ? entryMode === 'multiple'
+              ? 'grid grid-cols-1 gap-6'
+              : 'grid grid-cols-1 gap-6 xl:grid-cols-[460px_1fr] xl:items-start'
             : 'space-y-4'
         }
       >
-        {/* LEFT: STREAMLINED 3-STEP ENTRY STUDIO (FLOOR USERS ONLY) */}
-        {isSectionLocked && (
+        {/* LEFT: STREAMLINED ENTRY STUDIO (FLOOR USERS ONLY) */}
+        {isSectionLocked && floorSectionTab !== 'ledger' && (
           <section
             className={`${
-              mobileMode === 'entry' ? 'block' : 'hidden xl:block'
+              floorSectionTab === 'entry'
+                ? entryMode === 'single'
+                  ? 'mx-auto w-full max-w-2xl'
+                  : 'w-full'
+                : mobileMode === 'entry'
+                  ? 'block'
+                  : 'hidden xl:block'
             } overflow-hidden rounded-2xl border border-slate-200 bg-white`}
           >
           {/* Studio Header */}
           <div className="px-5 pt-5 pb-4 sm:px-6">
-            <div className="flex items-start justify-between gap-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0">
                 <h2 className="font-display text-lg font-bold tracking-tight text-slate-900">
-                  New Defect Entry
+                  {entryMode === 'multiple'
+                    ? 'Multiple Defect Entry (10 Rows)'
+                    : 'New Defect Entry'}
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500">
                   {activeSection
@@ -1370,17 +2097,20 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   {currentInspectorName ? ` · Inspector: ${currentInspectorName}` : ''}
                   <span aria-hidden="true"> · </span>
                   <span className="tabular-nums font-medium text-slate-700">
-                    {validation.isValid
-                      ? 'Ready to save'
-                      : `${entryProgress.completed}/${entryProgress.total} completed`}
+                    {entryMode === 'multiple'
+                      ? `${activeMultiRowCount}/10 rows filled · ${validMultiRowCount} valid`
+                      : validation.isValid
+                        ? 'Ready to save'
+                        : `${entryProgress.completed}/${entryProgress.total} completed`}
                   </span>
                 </p>
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                {hasDraftInput && (
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {((entryMode === 'single' && hasDraftInput) ||
+                  (entryMode === 'multiple' && hasMultiDraftInput)) && (
                   <button
                     type="button"
-                    onClick={handleResetForm}
+                    onClick={entryMode === 'multiple' ? handleResetMultiForm : handleResetForm}
                     className="inline-flex min-h-[38px] items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap cursor-pointer"
                   >
                     Clear
@@ -1388,7 +2118,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={handleFillSample}
+                  onClick={entryMode === 'multiple' ? handleFillMultiSample : handleFillSample}
                   className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap cursor-pointer"
                 >
                   <Sparkles className="h-3.5 w-3.5 text-blue-700" />
@@ -1396,18 +2126,953 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* Single vs Multiple Entry Mode Switcher */}
+            <div className="mt-4 grid grid-cols-2 gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1">
+              <button
+                type="button"
+                onClick={() => setEntryMode('single')}
+                className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                  entryMode === 'single'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Plus className="h-3.5 w-3.5 shrink-0" />
+                <span>Single Entry</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setEntryMode('multiple')}
+                className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                  entryMode === 'multiple'
+                    ? 'bg-[#0b1f3b] text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5 shrink-0" />
+                <span>Multiple Entry (10 Rows)</span>
+              </button>
+            </div>
           </div>
 
           {/* Smooth Readiness Bar */}
           <div className="h-1 w-full bg-slate-100">
             <div
               className={`h-full transition-all duration-200 ${
-                validation.isValid ? 'bg-emerald-600' : 'bg-[#0b1f3b]'
+                entryMode === 'multiple'
+                  ? !multiHasValidationErrors && validMultiRowCount > 0
+                    ? 'bg-emerald-600'
+                    : 'bg-[#0b1f3b]'
+                  : validation.isValid
+                    ? 'bg-emerald-600'
+                    : 'bg-[#0b1f3b]'
               }`}
-              style={{ width: `${entryProgress.percent}%` }}
+              style={{
+                width:
+                  entryMode === 'multiple'
+                    ? `${Math.round((validMultiRowCount / MULTI_ENTRY_ROW_COUNT) * 100)}%`
+                    : `${entryProgress.percent}%`,
+              }}
             />
           </div>
 
+          {entryMode === 'multiple' ? (
+          <form onSubmit={handleMultiSubmit} className="divide-y divide-slate-200">
+            {/* EXCEL-STYLE TOP SHEET METADATA STRIP (SERIAL, DATE, STATUS, LOCATION, LINE) */}
+            <div className="bg-slate-50 px-4 py-4 sm:px-6">
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700">
+                  Sheet Header — Enter Once for All 10 Rows
+                </span>
+                <span className="text-xs font-medium text-slate-600">
+                  Section: <strong className="text-slate-900">{effectiveEntrySection || 'Current Section'}</strong>
+                </span>
+              </div>
+
+              <div
+                className={`grid grid-cols-2 gap-[1px] overflow-hidden rounded-lg border border-slate-300 bg-slate-300 ${
+                  isLineEnabled
+                    ? 'lg:grid-cols-[110px_165px_1fr_1fr_1fr]'
+                    : 'lg:grid-cols-[125px_185px_1fr_1fr]'
+                }`}
+              >
+                {/* Serial */}
+                <div className="flex flex-col bg-white">
+                  <div className="border-b border-slate-200 bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-700">
+                    Serial
+                  </div>
+                  <div className="flex flex-1 items-center bg-slate-50/70 px-2.5 py-2 font-mono text-sm font-bold text-[#0b1f3b] tabular-nums">
+                    #{autoDefectCode}
+                  </div>
+                </div>
+
+                {/* Date */}
+                <div className="flex flex-col bg-white">
+                  <div className="flex items-center justify-between border-b border-slate-200 bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-700">
+                    <label htmlFor="multi-qc-date">Date</label>
+                    {inspectionDate !== todayIso && (
+                      <button
+                        type="button"
+                        onClick={() => setInspectionDate(todayIso)}
+                        className="text-[10px] font-semibold text-blue-700 hover:underline cursor-pointer"
+                      >
+                        Today
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-1 items-center p-1">
+                    <input
+                      id="multi-qc-date"
+                      type="date"
+                      value={inspectionDate}
+                      onChange={(e) => setInspectionDate(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (isEnterKeyEvent(e)) {
+                          e.preventDefault();
+                          focusMultiCell(0, 'model');
+                        }
+                      }}
+                      aria-label="Inspection Date"
+                      className="min-h-[36px] w-full rounded px-1.5 font-mono text-xs font-medium text-slate-900 focus:bg-blue-50/40 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Status (Rejected / Rework) */}
+                <div className="flex flex-col bg-white">
+                  <div className="border-b border-slate-200 bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-700">
+                    Status
+                  </div>
+                  <div className="grid flex-1 grid-cols-2 gap-1 p-1">
+                    <button
+                      type="button"
+                      onClick={() => setDisposition('Rejected')}
+                      className={`min-h-[36px] rounded px-1.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                        disposition === 'Rejected'
+                          ? 'bg-red-700 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      Rejected
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDisposition('Rework')}
+                      className={`min-h-[36px] rounded px-1.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                        disposition === 'Rework'
+                          ? 'bg-amber-600 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      Rework
+                    </button>
+                  </div>
+                </div>
+
+                {/* Location */}
+                <div className="flex flex-col bg-white">
+                  <div className="border-b border-slate-200 bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-700">
+                    Location
+                  </div>
+                  {visibleLocations.length > 0 && visibleLocations.length <= 4 ? (
+                    <div
+                      className={`grid flex-1 gap-1 p-1 ${
+                        visibleLocations.length === 1
+                          ? 'grid-cols-1'
+                          : visibleLocations.length === 3
+                            ? 'grid-cols-3'
+                            : 'grid-cols-2'
+                      }`}
+                    >
+                      {visibleLocations.map((loc) => {
+                        const isSelected = stage.trim().toLowerCase() === loc.name.toLowerCase();
+                        return (
+                          <button
+                            key={loc.id}
+                            type="button"
+                            onClick={() => setStage(loc.name)}
+                            className={`min-h-[36px] truncate rounded px-1.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-[#0b1f3b] text-white'
+                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                            }`}
+                          >
+                            {loc.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="flex flex-1 items-center p-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveMultiRowIndex(null);
+                          setPickerSearchQuery('');
+                          setPickerSectionFilter('ALL');
+                          setSearchPickerMode('location');
+                        }}
+                        className={`flex min-h-[36px] w-full items-center justify-between gap-1.5 rounded px-2.5 py-1 text-left text-xs transition-colors cursor-pointer ${
+                          stage
+                            ? 'bg-blue-50/70 font-semibold text-slate-900 hover:bg-blue-100/70'
+                            : 'bg-slate-100 text-slate-400 hover:bg-slate-200'
+                        }`}
+                      >
+                        <span className="truncate">{stage || 'Select Location...'}</span>
+                        <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Line */}
+                {isLineEnabled && (
+                  <div className="col-span-2 flex flex-col bg-white lg:col-span-1">
+                    <div className="border-b border-slate-200 bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-700">
+                      Line
+                    </div>
+                    {visibleLines.length > 0 && visibleLines.length <= 4 ? (
+                      <div
+                        className={`grid flex-1 gap-1 p-1 ${
+                          visibleLines.length === 1
+                            ? 'grid-cols-1'
+                            : visibleLines.length === 3
+                              ? 'grid-cols-3'
+                              : 'grid-cols-2'
+                        }`}
+                      >
+                        {visibleLines.map((ln) => {
+                          const isSelected = line.trim().toLowerCase() === ln.name.toLowerCase();
+                          return (
+                            <button
+                              key={ln.id}
+                              type="button"
+                              onClick={() => setLine(ln.name)}
+                              className={`min-h-[36px] truncate rounded px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                                isSelected
+                                  ? 'bg-[#0b1f3b] text-white'
+                                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                              }`}
+                            >
+                              {ln.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="flex flex-1 items-center p-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveMultiRowIndex(null);
+                            setPickerSearchQuery('');
+                            setPickerSectionFilter('ALL');
+                            setSearchPickerMode('line');
+                          }}
+                          className={`flex min-h-[36px] w-full items-center justify-between gap-1.5 rounded px-2.5 py-1 text-left text-xs transition-colors cursor-pointer ${
+                            line
+                              ? 'bg-blue-50/70 font-semibold text-slate-900 hover:bg-blue-100/70'
+                              : 'bg-slate-50 text-slate-400 hover:bg-slate-100'
+                          }`}
+                        >
+                          <span className="truncate">{line || 'Select Line...'}</span>
+                          <Search className="h-3.5 w-3.5 shrink-0 text-blue-700" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {multiSubmittedAttempt && multiHeaderIssues.length > 0 && (
+                <p className="mt-2 text-xs font-medium text-red-700">
+                  {multiHeaderIssues.map((i) => i.message).join(' · ')}
+                </p>
+              )}
+
+              {/* Optional Common Defect Quick-Fill Bar */}
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+                <div className="flex flex-1 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveMultiRowIndex(null);
+                      setPickerSearchQuery('');
+                      setPickerSectionFilter('ALL');
+                      setSearchPickerMode('defectDescription');
+                    }}
+                    className={`flex min-h-[42px] flex-1 items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                      dispositionReason.trim()
+                        ? 'border-blue-300 bg-white font-semibold text-slate-900'
+                        : 'border-slate-300 bg-white text-slate-500 hover:border-blue-400'
+                    }`}
+                  >
+                    <span className="truncate">
+                      {dispositionReason.trim() ||
+                        (visibleDefectDescriptions.length === 0
+                          ? effectiveEntrySection
+                            ? `No defect descriptions assigned to ${effectiveEntrySection}`
+                            : 'No defect descriptions added yet'
+                          : 'Optional: Choose Common Defect Description (for blank rows)...')}
+                    </span>
+                    <Search className="h-3.5 w-3.5 shrink-0 text-blue-700" />
+                  </button>
+                  {dispositionReason.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => setDispositionReason('')}
+                      className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                {recentDefectReasons.length > 0 && !dispositionReason.trim() && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-slate-500">Quick:</span>
+                    {recentDefectReasons.map((reason) => (
+                      <button
+                        key={reason}
+                        type="button"
+                        onClick={() => setDispositionReason(reason)}
+                        className="max-w-[180px] truncate rounded border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:border-blue-400 hover:bg-blue-50 cursor-pointer"
+                      >
+                        {reason}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* FAST MOBILE CARDS OR EXCEL SPREADSHEET TABLE */}
+            <div className="px-4 py-4 sm:px-6">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setMultiLayout('cards')}
+                    className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                      multiLayout === 'cards'
+                        ? 'bg-white text-[#0b1f3b] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5" />
+                    <span>Fast Cards</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMultiLayout('sheet')}
+                    className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                      multiLayout === 'sheet'
+                        ? 'bg-white text-[#0b1f3b] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5" />
+                    <span>Excel Sheet</span>
+                  </button>
+                </div>
+
+                <div className="text-xs font-mono font-semibold text-slate-700 tabular-nums">
+                  {activeMultiRowCount} / 10 Rows ·{' '}
+                  {multiRows.reduce(
+                    (sum, r) =>
+                      sum +
+                      (Number.isInteger(Number(r.affectedQty)) && Number(r.affectedQty) > 0
+                        ? Number(r.affectedQty)
+                        : 0),
+                    0
+                  )}{' '}
+                  Qty
+                </div>
+              </div>
+
+              <div ref={multiGridRef}>
+                {multiLayout === 'cards' ? (
+                  <div className="space-y-3">
+                    {(() => {
+                      let lastActiveIdx = -1;
+                      for (let i = MULTI_ENTRY_ROW_COUNT - 1; i >= 0; i -= 1) {
+                        if (isMultiRowStarted(multiRows[i])) {
+                          lastActiveIdx = i;
+                          break;
+                        }
+                      }
+                      const visibleCardCount = showAllMultiRows
+                        ? MULTI_ENTRY_ROW_COUNT
+                        : Math.min(MULTI_ENTRY_ROW_COUNT, Math.max(3, lastActiveIdx + 2));
+
+                      return (
+                        <>
+                          {multiRows.slice(0, visibleCardCount).map((row, idx) => {
+                            const rowModel = models.find((m) => m.id === row.modelId);
+                            const rowPart = parts.find((p) => p.id === row.partId);
+                            const rowValidation = multiRowValidations[idx];
+                            const showRowError =
+                              multiSubmittedAttempt &&
+                              rowValidation.active &&
+                              !rowValidation.result.isValid;
+                            const prevStarted =
+                              idx > 0 && isMultiRowStarted(multiRows[idx - 1]);
+
+                            return (
+                              <div
+                                key={idx}
+                                className={`overflow-hidden rounded-xl border transition-colors ${
+                                  showRowError
+                                    ? 'border-red-300 bg-red-50/40'
+                                    : rowValidation.active && rowValidation.result.isValid
+                                      ? 'border-emerald-300 bg-emerald-50/20'
+                                      : 'border-slate-300 bg-white'
+                                }`}
+                              >
+                                {/* Card Row Header */}
+                                <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="font-mono text-xs font-bold text-[#0b1f3b] tabular-nums">
+                                      Row {idx + 1}
+                                    </span>
+                                    <span
+                                      className={`truncate text-[11px] font-medium ${
+                                        showRowError
+                                          ? 'text-red-700'
+                                          : rowValidation.active && rowValidation.result.isValid
+                                            ? 'text-emerald-700'
+                                            : rowValidation.active
+                                              ? 'text-blue-700'
+                                              : 'text-slate-400'
+                                      }`}
+                                    >
+                                      {showRowError
+                                        ? 'Incomplete'
+                                        : rowValidation.active && rowValidation.result.isValid
+                                          ? 'Ready'
+                                          : rowValidation.active
+                                            ? 'In progress'
+                                            : 'Blank'}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {prevStarted && !row.modelId && (
+                                      <button
+                                        type="button"
+                                        tabIndex={-1}
+                                        onClick={() => handleCopyPrevMultiRow(idx)}
+                                        className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 cursor-pointer"
+                                      >
+                                        <Copy className="h-3 w-3" />
+                                        <span>Same as Row {idx}</span>
+                                      </button>
+                                    )}
+                                    {rowValidation.active && (
+                                      <button
+                                        type="button"
+                                        tabIndex={-1}
+                                        onClick={() => handleClearMultiRow(idx)}
+                                        aria-label={`Clear Row ${idx + 1}`}
+                                        className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                                      >
+                                        <X className="h-4 w-4" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="space-y-2 p-2.5">
+                                  {/* Line 1: Model + Part */}
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <button
+                                      type="button"
+                                      data-multi-row={idx}
+                                      data-multi-col="model"
+                                      onKeyDown={(e) => handleMultiCellKeyDown(e, idx, 'model')}
+                                      onClick={() => {
+                                        setActiveMultiRowIndex(idx);
+                                        setPickerSearchQuery('');
+                                        setPickerSectionFilter('ALL');
+                                        setSearchPickerMode('model');
+                                      }}
+                                      className={`flex min-h-[46px] items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors focus:border-blue-600 focus:outline-none cursor-pointer ${
+                                        rowModel
+                                          ? 'border-blue-200 bg-blue-50/40 font-semibold text-slate-900'
+                                          : 'border-slate-200 bg-slate-50/70 text-slate-400'
+                                      }`}
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="text-[10px] font-medium text-slate-500">
+                                          Model
+                                        </div>
+                                        <div className="truncate">
+                                          {rowModel ? rowModel.name : 'Select model'}
+                                        </div>
+                                      </div>
+                                      <Search className="h-3.5 w-3.5 shrink-0 text-blue-700" />
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      data-multi-row={idx}
+                                      data-multi-col="part"
+                                      onKeyDown={(e) => handleMultiCellKeyDown(e, idx, 'part')}
+                                      onClick={() => {
+                                        setActiveMultiRowIndex(idx);
+                                        setPickerSearchQuery('');
+                                        setPickerSectionFilter('ALL');
+                                        setSearchPickerMode('part');
+                                      }}
+                                      className={`flex min-h-[46px] items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors focus:border-blue-600 focus:outline-none cursor-pointer ${
+                                        rowPart
+                                          ? 'border-blue-200 bg-blue-50/40 font-semibold text-slate-900'
+                                          : 'border-slate-200 bg-slate-50/70 text-slate-400'
+                                      }`}
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="text-[10px] font-medium text-slate-500">
+                                          Part
+                                        </div>
+                                        <div className="truncate">
+                                          {rowPart ? rowPart.name : 'Select part'}
+                                        </div>
+                                      </div>
+                                      <Search className="h-3.5 w-3.5 shrink-0 text-blue-700" />
+                                    </button>
+                                  </div>
+
+                                  {/* Line 2: Qty + Responsible Section */}
+                                  <div className="grid grid-cols-[92px_1fr] gap-2">
+                                    <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-2 py-1 focus-within:border-blue-600 focus-within:bg-white">
+                                      <div className="text-[10px] font-medium text-slate-500">
+                                        Qty
+                                      </div>
+                                      <input
+                                        type="number"
+                                        inputMode="numeric"
+                                        min={1}
+                                        step={1}
+                                        data-multi-row={idx}
+                                        data-multi-col="qty"
+                                        enterKeyHint={
+                                          idx === MULTI_ENTRY_ROW_COUNT - 1 ? 'done' : 'next'
+                                        }
+                                        value={row.affectedQty}
+                                        onChange={(e) =>
+                                          handleMultiRowFieldChange(
+                                            idx,
+                                            'affectedQty',
+                                            e.target.value
+                                          )
+                                        }
+                                        onKeyDown={(e) => handleMultiCellKeyDown(e, idx, 'qty')}
+                                        placeholder="0"
+                                        aria-label={`Row ${idx + 1} quantity`}
+                                        className="w-full bg-transparent font-mono text-sm font-bold tabular-nums text-slate-900 placeholder:font-normal placeholder:text-slate-300 focus:outline-none"
+                                      />
+                                    </div>
+
+                                    <button
+                                      type="button"
+                                      data-multi-row={idx}
+                                      data-multi-col="section"
+                                      onKeyDown={(e) => handleMultiCellKeyDown(e, idx, 'section')}
+                                      onClick={() => {
+                                        setActiveMultiRowIndex(idx);
+                                        setPickerSearchQuery('');
+                                        setPickerSectionFilter('ALL');
+                                        setSearchPickerMode('section');
+                                      }}
+                                      className={`flex min-h-[46px] items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors focus:border-blue-600 focus:outline-none cursor-pointer ${
+                                        row.responsibleSection
+                                          ? 'border-blue-200 bg-blue-50/40 font-semibold text-slate-900'
+                                          : 'border-slate-200 bg-slate-50/70 text-slate-400'
+                                      }`}
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="text-[10px] font-medium text-slate-500">
+                                          Responsible Section
+                                        </div>
+                                        <div className="truncate">
+                                          {row.responsibleSection || 'Select section'}
+                                        </div>
+                                      </div>
+                                      <Search className="h-3.5 w-3.5 shrink-0 text-blue-700" />
+                                    </button>
+                                  </div>
+
+                                  {/* Line 3: Defect Description */}
+                                  <button
+                                    type="button"
+                                    data-multi-row={idx}
+                                    data-multi-col="reason"
+                                    onKeyDown={(e) => handleMultiCellKeyDown(e, idx, 'reason')}
+                                    onClick={() => {
+                                      setActiveMultiRowIndex(idx);
+                                      setPickerSearchQuery('');
+                                      setPickerSectionFilter('ALL');
+                                      setSearchPickerMode('defectDescription');
+                                    }}
+                                    aria-label={`Row ${idx + 1} defect description`}
+                                    className={`flex min-h-[46px] w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left text-xs transition-colors focus:border-blue-600 focus:outline-none cursor-pointer ${
+                                      showRowError &&
+                                      rowValidation.result.issues.some(
+                                        (i) => i.field === 'dispositionReason'
+                                      )
+                                        ? 'border-red-300 bg-red-50/50 text-red-900'
+                                        : row.dispositionReason
+                                          ? 'border-blue-200 bg-blue-50/40 font-semibold text-slate-900'
+                                          : 'border-slate-200 bg-slate-50/70 text-slate-400'
+                                    }`}
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="text-[10px] font-medium text-slate-500">
+                                        Defect Description
+                                      </div>
+                                      <div className="truncate">
+                                        {row.dispositionReason ||
+                                          (dispositionReason.trim()
+                                            ? `Common: ${dispositionReason.trim()}`
+                                            : 'Select defect description')}
+                                      </div>
+                                    </div>
+                                    <Search className="h-3.5 w-3.5 shrink-0 text-blue-700" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+
+                          {visibleCardCount < MULTI_ENTRY_ROW_COUNT && (
+                            <button
+                              type="button"
+                              onClick={() => setShowAllMultiRows(true)}
+                              className="flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-4 py-2 text-xs font-semibold text-slate-700 hover:border-blue-400 hover:bg-blue-50/40 cursor-pointer"
+                            >
+                              <Plus className="h-3.5 w-3.5 text-blue-700" />
+                              <span>
+                                Show All {MULTI_ENTRY_ROW_COUNT} Rows (
+                                {MULTI_ENTRY_ROW_COUNT - visibleCardCount} more)
+                              </span>
+                            </button>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto rounded-lg border border-slate-300 bg-white">
+                    <table className="w-full min-w-[920px] border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-300 bg-slate-100/90 text-[10px] font-semibold text-slate-500">
+                          <th className="sticky left-0 z-10 w-12 border-r border-slate-300 bg-slate-100 py-1 text-center font-mono">
+                            A
+                          </th>
+                          <th className="w-[185px] border-r border-slate-300 py-1 text-center font-mono">
+                            B
+                          </th>
+                          <th className="w-[185px] border-r border-slate-300 py-1 text-center font-mono">
+                            C
+                          </th>
+                          <th className="w-[92px] border-r border-slate-300 py-1 text-center font-mono">
+                            D
+                          </th>
+                          <th className="w-[180px] border-r border-slate-300 py-1 text-center font-mono">
+                            E
+                          </th>
+                          <th className="min-w-[230px] border-r border-slate-300 py-1 text-center font-mono">
+                            F
+                          </th>
+                          <th className="w-10 py-1 text-center font-mono" aria-label="Clear" />
+                        </tr>
+                        <tr className="border-b-2 border-slate-400 bg-[#0b1f3b] text-left text-xs font-semibold text-white">
+                          <th className="sticky left-0 z-10 border-r border-slate-600 bg-[#0b1f3b] px-2 py-2.5 text-center">
+                            Sr.no
+                          </th>
+                          <th className="border-r border-slate-600 px-3 py-2.5">Model</th>
+                          <th className="border-r border-slate-600 px-3 py-2.5">Parts</th>
+                          <th className="border-r border-slate-600 px-2.5 py-2.5 text-center">
+                            Quantity
+                          </th>
+                          <th className="border-r border-slate-600 px-3 py-2.5">
+                            Responsible Section
+                          </th>
+                          <th className="border-r border-slate-600 px-3 py-2.5">
+                            Defect Description
+                          </th>
+                          <th className="px-1.5 py-2.5 text-center" title="Clear Row">
+                            ×
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-300">
+                        {multiRows.map((row, idx) => {
+                          const rowModel = models.find((m) => m.id === row.modelId);
+                          const rowPart = parts.find((p) => p.id === row.partId);
+                          const rowValidation = multiRowValidations[idx];
+                          const showRowError =
+                            multiSubmittedAttempt &&
+                            rowValidation.active &&
+                            !rowValidation.result.isValid;
+
+                          const rowBgClass = showRowError
+                            ? 'bg-red-50/70'
+                            : rowValidation.active && rowValidation.result.isValid
+                              ? 'bg-emerald-50/35'
+                              : idx % 2 === 0
+                                ? 'bg-white'
+                                : 'bg-slate-50/40';
+
+                          return (
+                            <tr key={idx} className={`${rowBgClass} transition-colors`}>
+                              {/* Col A: Sr.no (Sticky) */}
+                              <td
+                                className={`sticky left-0 z-10 border-r border-slate-300 px-2 py-1 text-center font-mono text-xs font-bold tabular-nums ${
+                                  showRowError
+                                    ? 'bg-red-100 text-red-800'
+                                    : rowValidation.active && rowValidation.result.isValid
+                                      ? 'bg-emerald-100 text-emerald-900'
+                                      : rowValidation.active
+                                        ? 'bg-blue-50 text-[#0b1f3b]'
+                                        : 'bg-slate-100 text-slate-600'
+                                }`}
+                              >
+                                {idx + 1}
+                              </td>
+
+                              {/* Col B: Model Cell */}
+                              <td className="border-r border-slate-300 p-0">
+                                <button
+                                  type="button"
+                                  data-multi-row={idx}
+                                  data-multi-col="model"
+                                  onKeyDown={(e) => handleMultiCellKeyDown(e, idx, 'model')}
+                                  onClick={() => {
+                                    setActiveMultiRowIndex(idx);
+                                    setPickerSearchQuery('');
+                                    setPickerSectionFilter('ALL');
+                                    setSearchPickerMode('model');
+                                  }}
+                                  className={`flex min-h-[42px] w-full items-center justify-between gap-1.5 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-blue-50/60 focus:bg-blue-50 focus:ring-2 focus:ring-inset focus:ring-blue-600 focus:outline-none cursor-pointer ${
+                                    rowModel ? 'font-semibold text-slate-900' : 'text-slate-400'
+                                  }`}
+                                >
+                                  <span className="truncate">
+                                    {rowModel ? rowModel.name : 'Select model...'}
+                                  </span>
+                                  <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                </button>
+                              </td>
+
+                              {/* Col C: Parts Cell */}
+                              <td className="border-r border-slate-300 p-0">
+                                <button
+                                  type="button"
+                                  data-multi-row={idx}
+                                  data-multi-col="part"
+                                  onKeyDown={(e) => handleMultiCellKeyDown(e, idx, 'part')}
+                                  onClick={() => {
+                                    setActiveMultiRowIndex(idx);
+                                    setPickerSearchQuery('');
+                                    setPickerSectionFilter('ALL');
+                                    setSearchPickerMode('part');
+                                  }}
+                                  className={`flex min-h-[42px] w-full items-center justify-between gap-1.5 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-blue-50/60 focus:bg-blue-50 focus:ring-2 focus:ring-inset focus:ring-blue-600 focus:outline-none cursor-pointer ${
+                                    rowPart ? 'font-semibold text-slate-900' : 'text-slate-400'
+                                  }`}
+                                >
+                                  <span className="truncate">
+                                    {rowPart ? rowPart.name : 'Select part...'}
+                                  </span>
+                                  <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                </button>
+                              </td>
+
+                              {/* Col D: Quantity Cell */}
+                              <td className="border-r border-slate-300 p-0">
+                                <input
+                                  type="number"
+                                  inputMode="numeric"
+                                  min={1}
+                                  step={1}
+                                  data-multi-row={idx}
+                                  data-multi-col="qty"
+                                  enterKeyHint={idx === MULTI_ENTRY_ROW_COUNT - 1 ? 'done' : 'next'}
+                                  value={row.affectedQty}
+                                  onChange={(e) =>
+                                    handleMultiRowFieldChange(idx, 'affectedQty', e.target.value)
+                                  }
+                                  onKeyDown={(e) => handleMultiCellKeyDown(e, idx, 'qty')}
+                                  placeholder="0"
+                                  aria-label={`Row ${idx + 1} quantity`}
+                                  className="min-h-[42px] w-full bg-transparent px-2 py-1.5 text-center font-mono text-sm font-bold tabular-nums text-slate-900 placeholder:font-normal placeholder:text-slate-300 focus:bg-blue-50/60 focus:ring-2 focus:ring-inset focus:ring-blue-600 focus:outline-none"
+                                />
+                              </td>
+
+                              {/* Col E: Responsible Section Cell */}
+                              <td className="border-r border-slate-300 p-0">
+                                <button
+                                  type="button"
+                                  data-multi-row={idx}
+                                  data-multi-col="section"
+                                  onKeyDown={(e) => handleMultiCellKeyDown(e, idx, 'section')}
+                                  onClick={() => {
+                                    setActiveMultiRowIndex(idx);
+                                    setPickerSearchQuery('');
+                                    setPickerSectionFilter('ALL');
+                                    setSearchPickerMode('section');
+                                  }}
+                                  className={`flex min-h-[42px] w-full items-center justify-between gap-1.5 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-blue-50/60 focus:bg-blue-50 focus:ring-2 focus:ring-inset focus:ring-blue-600 focus:outline-none cursor-pointer ${
+                                    row.responsibleSection
+                                      ? 'font-semibold text-slate-900'
+                                      : 'text-slate-400'
+                                  }`}
+                                >
+                                  <span className="truncate">
+                                    {row.responsibleSection || 'Select section...'}
+                                  </span>
+                                  <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                </button>
+                              </td>
+
+                              {/* Col F: Defect Description Cell */}
+                              <td className="border-r border-slate-300 p-0">
+                                <button
+                                  type="button"
+                                  data-multi-row={idx}
+                                  data-multi-col="reason"
+                                  onKeyDown={(e) => handleMultiCellKeyDown(e, idx, 'reason')}
+                                  onClick={() => {
+                                    setActiveMultiRowIndex(idx);
+                                    setPickerSearchQuery('');
+                                    setPickerSectionFilter('ALL');
+                                    setSearchPickerMode('defectDescription');
+                                  }}
+                                  aria-label={`Row ${idx + 1} defect description`}
+                                  className={`flex min-h-[42px] w-full items-center justify-between gap-1.5 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-blue-50/60 focus:bg-blue-50 focus:ring-2 focus:ring-inset focus:ring-blue-600 focus:outline-none cursor-pointer ${
+                                    row.dispositionReason
+                                      ? 'font-semibold text-slate-900'
+                                      : 'text-slate-400'
+                                  }`}
+                                >
+                                  <span className="truncate">
+                                    {row.dispositionReason ||
+                                      (dispositionReason.trim()
+                                        ? dispositionReason.trim()
+                                        : 'Select defect...')}
+                                  </span>
+                                  <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                </button>
+                              </td>
+
+                              {/* Clear Cell */}
+                              <td className="p-0 text-center">
+                                <button
+                                  type="button"
+                                  tabIndex={-1}
+                                  disabled={!rowValidation.active}
+                                  onClick={() => handleClearMultiRow(idx)}
+                                  title={`Clear Row ${idx + 1}`}
+                                  aria-label={`Clear Row ${idx + 1}`}
+                                  className="flex min-h-[42px] w-full items-center justify-center text-slate-400 hover:bg-red-50 hover:text-red-700 disabled:opacity-20 cursor-pointer"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                      <tfoot>
+                        <tr className="border-t-2 border-slate-400 bg-slate-100 text-xs font-semibold text-slate-800">
+                          <td className="sticky left-0 z-10 border-r border-slate-300 bg-slate-200 px-2 py-2.5 text-center font-mono">
+                            SUM
+                          </td>
+                          <td colSpan={2} className="border-r border-slate-300 px-3 py-2.5">
+                            {validMultiRowCount} valid / {activeMultiRowCount} filled rows
+                          </td>
+                          <td className="border-r border-slate-300 px-2.5 py-2.5 text-center font-mono text-sm font-bold text-[#0b1f3b] tabular-nums">
+                            {multiRows.reduce(
+                              (sum, r) =>
+                                sum +
+                                (Number.isInteger(Number(r.affectedQty)) && Number(r.affectedQty) > 0
+                                  ? Number(r.affectedQty)
+                                  : 0),
+                              0
+                            )}
+                          </td>
+                          <td colSpan={3} className="px-3 py-2.5 font-normal text-slate-600">
+                            {activeMultiRowCount === 0
+                              ? 'Fill Model, Parts, Qty, Section & Defect to save'
+                              : !multiHasValidationErrors
+                                ? `Ready to save under Serial #${autoDefectCode}`
+                                : 'Complete missing cells in filled rows'}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Row-by-Row Validation Details (Shown cleanly beneath sheet on submit attempt) */}
+              {multiSubmittedAttempt &&
+                multiRowValidations.some((r) => r.active && !r.result.isValid) && (
+                  <div className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-900">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      <XCircle className="h-4 w-4 shrink-0 text-red-700" />
+                      <span>Please complete the highlighted rows:</span>
+                    </div>
+                    <ul className="mt-1.5 list-disc space-y-0.5 pl-5 text-[11px] text-red-800">
+                      {multiRowValidations
+                        .filter((r) => r.active && !r.result.isValid)
+                        .map((r) => (
+                          <li key={r.index}>
+                            <strong>Row {r.index + 1}:</strong>{' '}
+                            {r.result.issues.map((i) => i.message).join(' · ')}
+                          </li>
+                        ))}
+                    </ul>
+                  </div>
+                )}
+            </div>
+
+            {/* FOOTER: BATCH SUMMARY & SAVE CTA */}
+            <div className="space-y-3 bg-slate-50/70 px-5 py-4 sm:px-6">
+              {activeMultiRowCount > 0 && !multiHasValidationErrors ? (
+                <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+                  <span className="truncate font-medium">
+                    Serial #{autoDefectCode} · {inspectionDate} ·{' '}
+                    {isLineEnabled && line ? `${line} · ` : ''}
+                    {validMultiRowCount} {validMultiRowCount === 1 ? 'row' : 'rows'} ready ·{' '}
+                    {stage} · {disposition}
+                  </span>
+                </div>
+              ) : multiSubmittedAttempt && activeMultiRowCount === 0 ? (
+                <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-900">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    <XCircle className="h-4 w-4 shrink-0 text-red-700" />
+                    <span>Fill at least 1 row in the sheet before saving.</span>
+                  </div>
+                </div>
+              ) : null}
+
+              <button
+                ref={multiSaveBtnRef}
+                type="submit"
+                className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-blue-700 px-4 py-3 text-sm font-semibold text-white transition-all duration-150 hover:bg-blue-800 active:scale-[0.99] cursor-pointer"
+              >
+                <Layers className="h-4 w-4" />
+                <span>
+                  {validMultiRowCount > 0
+                    ? `Save ${validMultiRowCount} ${validMultiRowCount === 1 ? 'Row' : 'Rows'} Under Serial #${autoDefectCode}`
+                    : 'Save Sheet Entries'}
+                </span>
+              </button>
+            </div>
+          </form>
+          ) : (
           <form onSubmit={handleSubmit} className="divide-y divide-slate-100">
             {/* STEP 01: REFERENCE & LINE */}
             <div className="space-y-4 px-5 py-5 sm:px-6">
@@ -1454,8 +3119,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     >
                       Serial #
                     </label>
-                    <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700">
-                      Auto
+                    <span className="truncate max-w-[130px] rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700">
+                      {effectiveEntrySection ? `${effectiveEntrySection} · Auto` : 'Auto'}
                     </span>
                   </div>
                   <input
@@ -1464,7 +3129,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     readOnly
                     aria-readonly="true"
                     value={`#${autoDefectCode}`}
-                    title="Auto-generated sequential serial number"
+                    title="Auto-generated per-section sequential serial number"
                     className="mt-1.5 min-h-[46px] w-full cursor-default select-all rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-2 font-mono text-sm font-bold tracking-wider text-slate-800 focus:outline-none"
                   />
                   {renderFieldError('defectCode', true)}
@@ -1481,6 +3146,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          setActiveMultiRowIndex(null);
                           setPickerSearchQuery('');
                           setPickerSectionFilter('ALL');
                           setSearchPickerMode('line');
@@ -1530,6 +3196,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     <button
                       type="button"
                       onClick={() => {
+                        setActiveMultiRowIndex(null);
                         setPickerSearchQuery('');
                         setPickerSectionFilter('ALL');
                         setSearchPickerMode('line');
@@ -1585,6 +3252,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    setActiveMultiRowIndex(null);
                     setPickerSearchQuery('');
                     setPickerSectionFilter('ALL');
                     setSearchPickerMode('model');
@@ -1663,6 +3331,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    setActiveMultiRowIndex(null);
                     setPickerSearchQuery('');
                     setPickerSectionFilter('ALL');
                     setSearchPickerMode('part');
@@ -1701,6 +3370,21 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     <span>{selectedPart ? 'Change' : 'Select'}</span>
                   </span>
                 </button>
+                {!selectedPart && recentPartPicks.length > 0 && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-slate-400">Recent:</span>
+                    {recentPartPicks.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => handlePartChange(p.id)}
+                        className="min-h-[34px] rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-800 cursor-pointer"
+                      >
+                        {p.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {renderFieldError('partId', true)}
               </div>
 
@@ -1723,6 +3407,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    setActiveMultiRowIndex(null);
                     setPickerSearchQuery('');
                     setPickerSectionFilter('ALL');
                     setSearchPickerMode('section');
@@ -1780,30 +3465,53 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <span className="block text-xs font-semibold text-slate-800">Location</span>
-                  <div className="mt-1.5 grid grid-cols-2 gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1">
-                    <button
-                      type="button"
-                      onClick={() => setStage('Before')}
-                      className={`inline-flex min-h-[42px] items-center justify-center rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                        stage === 'Before'
-                          ? 'bg-[#0b1f3b] text-white shadow-xs'
-                          : 'text-slate-700 hover:text-slate-900'
+                  {visibleLocations.length > 0 && visibleLocations.length <= 4 ? (
+                    <div
+                      className={`mt-1.5 grid gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1 ${
+                        visibleLocations.length === 1
+                          ? 'grid-cols-1'
+                          : visibleLocations.length === 3
+                            ? 'grid-cols-3'
+                            : 'grid-cols-2'
                       }`}
                     >
-                      Before
-                    </button>
+                      {visibleLocations.map((loc) => {
+                        const isSelected = stage.trim().toLowerCase() === loc.name.toLowerCase();
+                        return (
+                          <button
+                            key={loc.id}
+                            type="button"
+                            onClick={() => setStage(loc.name)}
+                            className={`inline-flex min-h-[42px] items-center justify-center truncate rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-[#0b1f3b] text-white shadow-xs'
+                                : 'text-slate-700 hover:text-slate-900'
+                            }`}
+                          >
+                            {loc.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
                     <button
                       type="button"
-                      onClick={() => setStage('After')}
-                      className={`inline-flex min-h-[42px] items-center justify-center rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                        stage === 'After'
-                          ? 'bg-slate-800 text-white shadow-xs'
-                          : 'text-slate-700 hover:text-slate-900'
+                      onClick={() => {
+                        setActiveMultiRowIndex(null);
+                        setPickerSearchQuery('');
+                        setPickerSectionFilter('ALL');
+                        setSearchPickerMode('location');
+                      }}
+                      className={`mt-1.5 flex min-h-[46px] w-full items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left text-sm transition-colors cursor-pointer ${
+                        stage
+                          ? 'border-blue-200 bg-blue-50/40 font-semibold text-slate-900 hover:border-blue-300'
+                          : 'border-slate-300 bg-white text-slate-400 hover:border-slate-400'
                       }`}
                     >
-                      After
+                      <span className="truncate">{stage || 'Select Location...'}</span>
+                      <Search className="h-4 w-4 shrink-0 text-slate-400" />
                     </button>
-                  </div>
+                  )}
                   {renderFieldError('stage', true)}
                 </div>
 
@@ -1877,6 +3585,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   <input
                     id="qc-qty"
                     type="number"
+                    inputMode="numeric"
+                    enterKeyHint="next"
                     min={1}
                     step={1}
                     value={affectedQty}
@@ -1896,7 +3606,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 {renderFieldError('affectedQty', true)}
               </div>
 
-              {/* Defect Description + Quick Logged Suggestions */}
+              {/* Defect Description Unified Selector */}
               <div>
                 <div className="flex items-center justify-between gap-2">
                   <label
@@ -1904,6 +3614,11 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     className="block text-xs font-semibold text-slate-800"
                   >
                     Defect Description
+                    {effectiveEntrySection && (
+                      <span className="ml-1.5 font-normal text-blue-700">
+                        · {effectiveEntrySection} ({visibleDefectDescriptions.length})
+                      </span>
+                    )}
                   </label>
                   {dispositionReason && (
                     <button
@@ -1915,30 +3630,70 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     </button>
                   )}
                 </div>
-                <textarea
+                <button
                   id="qc-reason"
-                  rows={2}
-                  value={dispositionReason}
-                  onChange={(e) => setDispositionReason(e.target.value)}
-                  placeholder={`Describe the ${disposition.toLowerCase()} defect...`}
-                  className="mt-1.5 w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:bg-white focus:outline-none"
-                />
+                  type="button"
+                  onClick={() => {
+                    setActiveMultiRowIndex(null);
+                    setPickerSearchQuery('');
+                    setPickerSectionFilter('ALL');
+                    setSearchPickerMode('defectDescription');
+                  }}
+                  className={`mt-1.5 flex min-h-[50px] w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors cursor-pointer ${
+                    dispositionReason.trim()
+                      ? 'border-blue-200 bg-blue-50/40 hover:border-blue-300'
+                      : 'border-slate-200 bg-slate-50/70 hover:border-slate-300 hover:bg-white'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    {dispositionReason.trim() ? (
+                      <div className="truncate text-sm font-semibold text-slate-900">
+                        {selectedDefectDescription?.name ?? dispositionReason.trim()}
+                        {selectedDefectDescription && !selectedDefectDescription.active
+                          ? ' (Inactive)'
+                          : ''}
+                        {selectedDefectDescription &&
+                          normalizeSectionNames(selectedDefectDescription.sectionNames).length >
+                            0 && (
+                            <span className="ml-1.5 text-[11px] font-medium text-blue-700">
+                              ·{' '}
+                              {normalizeSectionNames(selectedDefectDescription.sectionNames).join(
+                                ', '
+                              )}
+                            </span>
+                          )}
+                      </div>
+                    ) : (
+                      <div className="truncate text-sm text-slate-400">
+                        {visibleDefectDescriptions.length === 0
+                          ? effectiveEntrySection
+                            ? `No defect descriptions assigned to ${effectiveEntrySection}`
+                            : 'No defect descriptions added yet'
+                          : 'Tap to choose Defect Description...'}
+                      </div>
+                    )}
+                  </div>
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 whitespace-nowrap shrink-0">
+                    <Search className="h-3.5 w-3.5" />
+                    <span>{dispositionReason.trim() ? 'Change' : 'Select'}</span>
+                  </span>
+                </button>
                 {!dispositionReason.trim() && recentDefectReasons.length > 0 && (
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] text-slate-400">Quick fill:</span>
+                    <span className="text-[11px] text-slate-400">Recent:</span>
                     {recentDefectReasons.map((reason) => (
                       <button
                         key={reason}
                         type="button"
                         onClick={() => setDispositionReason(reason)}
-                        className="max-w-[220px] truncate rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-800 cursor-pointer"
+                        className="min-h-[30px] max-w-[220px] truncate rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-800 cursor-pointer"
                       >
                         {reason}
                       </button>
                     ))}
                   </div>
                 )}
-                {renderFieldError('dispositionReason')}
+                {renderFieldError('dispositionReason', true)}
               </div>
             </div>
 
@@ -1978,13 +3733,17 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               </button>
             </div>
           </form>
+          )}
         </section>
         )}
 
         {/* RIGHT (OR FULL WIDTH): QC DEFECT NOTES LEDGER */}
+        {floorSectionTab !== 'entry' && (
         <section
           className={`${
-            isSectionLocked && mobileMode === 'entry' ? 'hidden xl:block' : 'block'
+            !floorSectionTab && isSectionLocked && mobileMode === 'entry'
+              ? 'hidden xl:block'
+              : 'block'
           } rounded-2xl border border-slate-200 bg-white`}
         >
           {!isSectionLocked && (
@@ -2355,8 +4114,11 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 className="min-h-[40px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-blue-600 focus:outline-none"
               >
                 <option value="ALL">All Locations</option>
-                <option value="Before">Before</option>
-                <option value="After">After</option>
+                {allLocationsInUse.map((loc) => (
+                  <option key={loc} value={loc}>
+                    {loc}
+                  </option>
+                ))}
               </select>
 
               <select
@@ -2477,6 +4239,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
             renderLedgerRecords(filteredNotes)
           )}
         </section>
+        )}
       </div>
 
       {/* NOTE EDIT / DELETE MODAL (ONLY THE CORE FIELDS) */}
@@ -2648,8 +4411,13 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     }}
                     className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                   >
-                    <option value="Before">Before</option>
-                    <option value="After">After</option>
+                    <option value="">Select Location...</option>
+                    {editCompatibleLocations.map((loc) => (
+                      <option key={loc.id} value={loc.name}>
+                        {loc.name}
+                        {!loc.active ? ' (Inactive)' : ''}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div>
@@ -2689,15 +4457,30 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 <label className="block text-xs font-semibold text-slate-700">
                   Defect
                 </label>
-                <textarea
-                  rows={2}
+                <select
                   value={editReason}
                   onChange={(e) => {
                     setEditReason(e.target.value);
                     setEditValidationError(null);
                   }}
-                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
-                />
+                  className="mt-1.5 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                >
+                  <option value="">
+                    {defectDescriptions.length === 0
+                      ? 'No Defect Descriptions added yet'
+                      : 'Select Defect Description...'}
+                  </option>
+                  {editCompatibleDefectDescriptions.map((desc) => (
+                    <option key={desc.id} value={desc.name}>
+                      {desc.name}
+                      {!desc.active ? ' (Inactive)' : ''}
+                    </option>
+                  ))}
+                  {editReason.trim() &&
+                    !editCompatibleDefectDescriptions.some(
+                      (d) => d.name.trim().toLowerCase() === editReason.trim().toLowerCase()
+                    ) && <option value={editReason}>{editReason} (Legacy/Unlisted)</option>}
+                </select>
               </div>
 
               <div>
@@ -2981,7 +4764,11 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                 ? 'Search Part'
                 : searchPickerMode === 'line'
                   ? 'Search Line'
-                  : 'Search Responsible Section'
+                  : searchPickerMode === 'location'
+                    ? 'Search Location'
+                    : searchPickerMode === 'defectDescription'
+                      ? 'Search Defect Description'
+                      : 'Search Responsible Section'
           }
         >
           <div className="flex max-h-[85vh] w-full max-w-md flex-col rounded-t-3xl border border-slate-200 bg-white p-5 sm:rounded-2xl sm:p-6">
@@ -2989,29 +4776,41 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
             <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-3.5">
               <div>
                 <h3 className="font-display text-base font-bold text-slate-900">
+                  {activeMultiRowIndex !== null ? `Row ${activeMultiRowIndex + 1} · ` : ''}
                   {searchPickerMode === 'model'
                     ? 'Choose Model'
                     : searchPickerMode === 'part'
                       ? 'Choose Part'
                       : searchPickerMode === 'line'
                         ? 'Choose Production Line'
-                        : 'Choose Responsible Section'}
+                        : searchPickerMode === 'location'
+                          ? 'Choose Location'
+                          : searchPickerMode === 'defectDescription'
+                            ? 'Choose Defect Description'
+                            : 'Choose Responsible Section'}
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500">
                   {searchPickerMode === 'model'
                     ? 'Select an active model from the catalog'
                     : searchPickerMode === 'part'
-                      ? selectedModel
-                        ? `Showing parts compatible with ${selectedModel.name}`
+                      ? pickerSelectedModel
+                        ? `Showing parts compatible with ${pickerSelectedModel.name}`
                         : 'Select an active part from the catalog'
                       : searchPickerMode === 'line'
                         ? 'Active lines configured in Settings'
-                        : 'Active responsible sections'}
+                        : searchPickerMode === 'location'
+                          ? 'Active locations configured in Models & Parts'
+                          : searchPickerMode === 'defectDescription'
+                            ? 'Active defect descriptions configured in Models & Parts'
+                            : 'Active responsible sections'}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setSearchPickerMode(null)}
+                onClick={() => {
+                  setSearchPickerMode(null);
+                  setActiveMultiRowIndex(null);
+                }}
                 className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
                 aria-label="Close Search"
               >
@@ -3024,8 +4823,141 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
               <input
                 type="text"
                 autoFocus
+                enterKeyHint="search"
                 value={pickerSearchQuery}
                 onChange={(e) => setPickerSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (!isEnterKeyEvent(e)) return;
+                  const q = pickerSearchQuery.trim().toLowerCase();
+                  const matchesPickerFilter = (itemSections?: string[]) => {
+                    if (effectiveEntrySection) {
+                      return matchesSectionScope(itemSections, effectiveEntrySection);
+                    }
+                    if (pickerSectionFilter === 'ALL') return true;
+                    if (pickerSectionFilter === '__SHARED__') {
+                      return normalizeSectionNames(itemSections).length === 0;
+                    }
+                    return matchesSectionScope(itemSections, pickerSectionFilter);
+                  };
+                  if (searchPickerMode === 'model') {
+                    const activeFiltered = models.filter(
+                      (m) =>
+                        m.status === 'Active' &&
+                        matchesPickerFilter(m.sectionNames) &&
+                        (!q || m.name.toLowerCase().includes(q))
+                    );
+                    if (activeFiltered.length === 1) {
+                      e.preventDefault();
+                      const m = activeFiltered[0];
+                      const targetRow = activeMultiRowIndex;
+                      if (targetRow !== null) {
+                        const res = handleMultiRowModelChange(targetRow, m.id);
+                        setSearchPickerMode(null);
+                        setActiveMultiRowIndex(null);
+                        window.setTimeout(
+                          () => focusMultiCell(targetRow, res === 'auto_part' ? 'qty' : 'part'),
+                          40
+                        );
+                      } else {
+                        const res = handleModelChange(m.id);
+                        if (res === 'needs_part') {
+                          setPickerSearchQuery('');
+                          setSearchPickerMode('part');
+                        } else {
+                          setSearchPickerMode(null);
+                        }
+                      }
+                    }
+                  } else if (searchPickerMode === 'part') {
+                    const activeFiltered = parts.filter(
+                      (p) =>
+                        p.active &&
+                        matchesPickerFilter(p.sectionNames) &&
+                        (!pickerModelId || p.compatibleModelIds.includes(pickerModelId)) &&
+                        (!q || p.name.toLowerCase().includes(q))
+                    );
+                    if (activeFiltered.length === 1) {
+                      e.preventDefault();
+                      const p = activeFiltered[0];
+                      const targetRow = activeMultiRowIndex;
+                      if (targetRow !== null) {
+                        handleMultiRowFieldChange(targetRow, 'partId', p.id);
+                        setSearchPickerMode(null);
+                        setActiveMultiRowIndex(null);
+                        window.setTimeout(() => focusMultiCell(targetRow, 'qty'), 40);
+                      } else {
+                        handlePartChange(p.id);
+                        setSearchPickerMode(null);
+                      }
+                    }
+                  } else if (searchPickerMode === 'line') {
+                    const activeFiltered = lines.filter(
+                      (ln) =>
+                        ln.active &&
+                        matchesPickerFilter(ln.sectionNames) &&
+                        (!q || ln.name.toLowerCase().includes(q))
+                    );
+                    if (activeFiltered.length === 1) {
+                      e.preventDefault();
+                      setLine(activeFiltered[0].name);
+                      setSearchPickerMode(null);
+                    }
+                  } else if (searchPickerMode === 'location') {
+                    const activeFiltered = effectiveCatalogLocations.filter(
+                      (loc) =>
+                        loc.active &&
+                        matchesPickerFilter(loc.sectionNames) &&
+                        (!q || loc.name.toLowerCase().includes(q))
+                    );
+                    if (activeFiltered.length === 1) {
+                      e.preventDefault();
+                      setStage(activeFiltered[0].name);
+                      setSearchPickerMode(null);
+                    }
+                  } else if (searchPickerMode === 'defectDescription') {
+                    const activeFiltered = defectDescriptions.filter(
+                      (d) =>
+                        d.active &&
+                        matchesPickerFilter(d.sectionNames) &&
+                        (!q || d.name.toLowerCase().includes(q))
+                    );
+                    if (activeFiltered.length === 1) {
+                      e.preventDefault();
+                      const desc = activeFiltered[0];
+                      const targetRow = activeMultiRowIndex;
+                      if (targetRow !== null) {
+                        handleMultiRowFieldChange(targetRow, 'dispositionReason', desc.name);
+                        setSearchPickerMode(null);
+                        setActiveMultiRowIndex(null);
+                        window.setTimeout(() => advanceMultiToNextRow(targetRow, 'reason'), 40);
+                      } else {
+                        setDispositionReason(desc.name);
+                        setSearchPickerMode(null);
+                      }
+                    }
+                  } else if (searchPickerMode === 'section') {
+                    const activeFiltered = sections.filter(
+                      (sec) =>
+                        sec.active &&
+                        matchesPickerFilter(sec.sectionNames) &&
+                        (!q || sec.name.toLowerCase().includes(q))
+                    );
+                    if (activeFiltered.length === 1) {
+                      e.preventDefault();
+                      const sec = activeFiltered[0];
+                      const targetRow = activeMultiRowIndex;
+                      if (targetRow !== null) {
+                        handleMultiRowFieldChange(targetRow, 'responsibleSection', sec.name);
+                        setSearchPickerMode(null);
+                        setActiveMultiRowIndex(null);
+                        window.setTimeout(() => focusMultiCell(targetRow, 'reason'), 40);
+                      } else {
+                        setResponsibleSection(sec.name);
+                        setSearchPickerMode(null);
+                      }
+                    }
+                  }
+                }}
                 placeholder={
                   searchPickerMode === 'model'
                     ? 'Type to filter models...'
@@ -3033,7 +4965,11 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                       ? 'Type to filter parts...'
                       : searchPickerMode === 'line'
                         ? 'Type to filter lines (AC Line, DC Line...)'
-                        : 'Type to filter sections...'
+                        : searchPickerMode === 'location'
+                          ? 'Type to filter locations...'
+                          : searchPickerMode === 'defectDescription'
+                            ? 'Type to filter defect descriptions...'
+                            : 'Type to filter sections...'
                 }
                 className="min-h-[46px] w-full rounded-xl border border-slate-200 bg-slate-50/80 pl-10 pr-10 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
               />
@@ -3052,6 +4988,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
             {(searchPickerMode === 'model' ||
               searchPickerMode === 'part' ||
               searchPickerMode === 'line' ||
+              searchPickerMode === 'location' ||
+              searchPickerMode === 'defectDescription' ||
               searchPickerMode === 'section') &&
               (effectiveEntrySection ? (
                 <div className="mt-2.5 flex items-center justify-between rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-xs text-blue-900">
@@ -3105,6 +5043,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
 
             {(searchPickerMode === 'part' ||
               searchPickerMode === 'line' ||
+              searchPickerMode === 'location' ||
+              searchPickerMode === 'defectDescription' ||
               searchPickerMode === 'section') && (
               <div className="mt-2.5 flex items-center justify-end">
                 {searchPickerMode === 'part' && (
@@ -3127,6 +5067,30 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                       className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
                     />
                     <span>Show inactive lines</span>
+                  </label>
+                )}
+                {searchPickerMode === 'location' && (
+                  <label className="flex items-center gap-1.5 text-xs text-slate-500 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={showInactiveLocationsForTest}
+                      onChange={(e) => setShowInactiveLocationsForTest(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                    />
+                    <span>Show inactive locations</span>
+                  </label>
+                )}
+                {searchPickerMode === 'defectDescription' && (
+                  <label className="flex items-center gap-1.5 text-xs text-slate-500 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={showInactiveDefectDescriptionsForTest}
+                      onChange={(e) =>
+                        setShowInactiveDefectDescriptionsForTest(e.target.checked)
+                      }
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                    />
+                    <span>Show inactive descriptions</span>
                   </label>
                 )}
                 {searchPickerMode === 'section' && (
@@ -3173,50 +5137,117 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                       </div>
                     );
                   }
-                  return filtered.map((m) => {
-                    const isBlocked = m.status === 'Discontinued';
-                    const isSelected = modelId === m.id;
-                    const secLabels = normalizeSectionNames(m.sectionNames);
-                    const partCount = parts.filter(
-                      (p) =>
-                        p.active &&
-                        matchesSectionScope(p.sectionNames, effectiveEntrySection) &&
-                        p.compatibleModelIds.includes(m.id)
-                    ).length;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        disabled={isBlocked}
-                        onClick={() => {
-                          handleModelChange(m.id);
-                          setSearchPickerMode(null);
-                        }}
-                        className={`flex min-h-[48px] w-full items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
-                          isBlocked
-                            ? 'border-red-100 bg-red-50/50 text-slate-400 cursor-not-allowed'
-                            : isSelected
-                              ? 'border-blue-600 bg-blue-50 text-blue-950 cursor-pointer'
-                              : 'border-slate-200 bg-white text-slate-900 hover:bg-slate-50 cursor-pointer'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-semibold">{m.name}</div>
-                          <div className="text-[11px] text-slate-500">
-                            {secLabels.length > 0 ? secLabels.join(', ') : 'All Sections'} ·{' '}
-                            {partCount} validated parts
+                  const quickRecentModels = !q ? recentModelPicks : [];
+                  return (
+                    <>
+                      {quickRecentModels.length > 0 && (
+                        <div className="mb-2 rounded-lg border border-slate-200 bg-slate-50 p-2">
+                          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                            Recent Quick Pick
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {quickRecentModels.map((rm) => (
+                              <button
+                                key={`recent-m-${rm.id}`}
+                                type="button"
+                                onClick={() => {
+                                  const targetRow = activeMultiRowIndex;
+                                  if (targetRow !== null) {
+                                    const res = handleMultiRowModelChange(targetRow, rm.id);
+                                    setSearchPickerMode(null);
+                                    setActiveMultiRowIndex(null);
+                                    window.setTimeout(
+                                      () =>
+                                        focusMultiCell(
+                                          targetRow,
+                                          res === 'auto_part' ? 'qty' : 'part'
+                                        ),
+                                      40
+                                    );
+                                  } else {
+                                    const res = handleModelChange(rm.id);
+                                    if (res === 'needs_part') {
+                                      setPickerSearchQuery('');
+                                      setSearchPickerMode('part');
+                                    } else {
+                                      setSearchPickerMode(null);
+                                    }
+                                  }
+                                }}
+                                className="min-h-[36px] rounded-md border border-blue-200 bg-white px-2.5 py-1 text-xs font-semibold text-blue-900 hover:bg-blue-50 cursor-pointer"
+                              >
+                                {rm.name}
+                              </button>
+                            ))}
                           </div>
                         </div>
-                        <span
-                          className={`text-xs font-semibold whitespace-nowrap shrink-0 ${
-                            isBlocked ? 'text-red-700' : 'text-emerald-700'
-                          }`}
-                        >
-                          {isBlocked ? 'Discontinued' : 'Active'}
-                        </span>
-                      </button>
-                    );
-                  });
+                      )}
+                      {filtered.map((m) => {
+                        const isBlocked = m.status === 'Discontinued';
+                        const isSelected = pickerModelId === m.id;
+                        const secLabels = normalizeSectionNames(m.sectionNames);
+                        const partCount = parts.filter(
+                          (p) =>
+                            p.active &&
+                            matchesSectionScope(p.sectionNames, effectiveEntrySection) &&
+                            p.compatibleModelIds.includes(m.id)
+                        ).length;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            disabled={isBlocked}
+                            onClick={() => {
+                              const targetRow = activeMultiRowIndex;
+                              if (targetRow !== null) {
+                                const res = handleMultiRowModelChange(targetRow, m.id);
+                                setSearchPickerMode(null);
+                                setActiveMultiRowIndex(null);
+                                window.setTimeout(
+                                  () =>
+                                    focusMultiCell(
+                                      targetRow,
+                                      res === 'auto_part' ? 'qty' : 'part'
+                                    ),
+                                  40
+                                );
+                              } else {
+                                const res = handleModelChange(m.id);
+                                if (res === 'needs_part') {
+                                  setPickerSearchQuery('');
+                                  setSearchPickerMode('part');
+                                } else {
+                                  setSearchPickerMode(null);
+                                }
+                              }
+                            }}
+                            className={`flex min-h-[48px] w-full items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
+                              isBlocked
+                                ? 'border-red-100 bg-red-50/50 text-slate-400 cursor-not-allowed'
+                                : isSelected
+                                  ? 'border-blue-600 bg-blue-50 text-blue-950 cursor-pointer'
+                                  : 'border-slate-200 bg-white text-slate-900 hover:bg-slate-50 cursor-pointer'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate text-sm font-semibold">{m.name}</div>
+                              <div className="text-[11px] text-slate-500">
+                                {secLabels.length > 0 ? secLabels.join(', ') : 'All Sections'} ·{' '}
+                                {partCount} validated parts
+                              </div>
+                            </div>
+                            <span
+                              className={`text-xs font-semibold whitespace-nowrap shrink-0 ${
+                                isBlocked ? 'text-red-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {isBlocked ? 'Discontinued' : 'Active'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </>
+                  );
                 })()
               ) : searchPickerMode === 'part' ? (
                 (() => {
@@ -3235,7 +5266,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     (p) =>
                       p.active &&
                       matchesPickerFilter(p.sectionNames) &&
-                      (!modelId || p.compatibleModelIds.includes(modelId)) &&
+                      (!pickerModelId || p.compatibleModelIds.includes(pickerModelId)) &&
                       (!q || p.name.toLowerCase().includes(q))
                   );
                   const blockedParts = showAllPartsForTest
@@ -3243,7 +5274,7 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                         (p) =>
                           (!p.active ||
                             !matchesPickerFilter(p.sectionNames) ||
-                            (modelId && !p.compatibleModelIds.includes(modelId))) &&
+                            (pickerModelId && !p.compatibleModelIds.includes(pickerModelId))) &&
                           (!q || p.name.toLowerCase().includes(q))
                       )
                     : [];
@@ -3252,8 +5283,8 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                   if (combined.length === 0) {
                     return (
                       <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
-                        {selectedModel
-                          ? `No validated parts matching "${pickerSearchQuery}" for ${selectedModel.name}.`
+                        {pickerSelectedModel
+                          ? `No validated parts matching "${pickerSearchQuery}" for ${pickerSelectedModel.name}.`
                           : effectiveEntrySection
                             ? `No active parts found for ${effectiveEntrySection}.`
                             : 'No active parts found in validation catalog.'}
@@ -3261,24 +5292,72 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     );
                   }
 
-                  return combined.map((p) => {
-                    const isCompatible = !modelId || p.compatibleModelIds.includes(modelId);
-                    const isSectionAllowed = matchesSectionScope(
-                      p.sectionNames,
-                      effectiveEntrySection
-                    );
-                    const isBlocked = !p.active || !isCompatible || !isSectionAllowed;
-                    const isSelected = partId === p.id;
-                    const secLabels = normalizeSectionNames(p.sectionNames);
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        disabled={isBlocked && !showAllPartsForTest}
-                        onClick={() => {
-                          handlePartChange(p.id);
-                          setSearchPickerMode(null);
-                        }}
+                  const quickRecentParts = !q
+                    ? activeValidatedParts.filter((p) =>
+                        notes.some((n) => n.partId === p.id)
+                      ).slice(0, 3)
+                    : [];
+
+                  return (
+                    <>
+                      {quickRecentParts.length > 0 && (
+                        <div className="mb-2 rounded-lg border border-slate-200 bg-slate-50 p-2">
+                          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                            Recent Quick Pick
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {quickRecentParts.map((rp) => (
+                              <button
+                                key={`recent-p-${rp.id}`}
+                                type="button"
+                                onClick={() => {
+                                  const targetRow = activeMultiRowIndex;
+                                  if (targetRow !== null) {
+                                    handleMultiRowFieldChange(targetRow, 'partId', rp.id);
+                                  } else {
+                                    handlePartChange(rp.id);
+                                  }
+                                  setSearchPickerMode(null);
+                                  setActiveMultiRowIndex(null);
+                                  if (targetRow !== null) {
+                                    window.setTimeout(() => focusMultiCell(targetRow, 'qty'), 40);
+                                  }
+                                }}
+                                className="min-h-[36px] rounded-md border border-blue-200 bg-white px-2.5 py-1 text-xs font-semibold text-blue-900 hover:bg-blue-50 cursor-pointer"
+                              >
+                                {rp.name}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {combined.map((p) => {
+                        const isCompatible = !pickerModelId || p.compatibleModelIds.includes(pickerModelId);
+                        const isSectionAllowed = matchesSectionScope(
+                          p.sectionNames,
+                          effectiveEntrySection
+                        );
+                        const isBlocked = !p.active || !isCompatible || !isSectionAllowed;
+                        const isSelected = pickerPartId === p.id;
+                        const secLabels = normalizeSectionNames(p.sectionNames);
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            disabled={isBlocked && !showAllPartsForTest}
+                            onClick={() => {
+                              const targetRow = activeMultiRowIndex;
+                              if (targetRow !== null) {
+                                handleMultiRowFieldChange(targetRow, 'partId', p.id);
+                              } else {
+                                handlePartChange(p.id);
+                              }
+                              setSearchPickerMode(null);
+                              setActiveMultiRowIndex(null);
+                              if (targetRow !== null) {
+                                window.setTimeout(() => focusMultiCell(targetRow, 'qty'), 40);
+                              }
+                            }}
                         className={`flex min-h-[48px] w-full items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
                           isBlocked
                             ? 'border-red-200 bg-red-50/50 text-slate-600 cursor-pointer'
@@ -3308,8 +5387,10 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                                 : 'Validated'}
                         </span>
                       </button>
-                    );
-                  });
+                        );
+                      })}
+                    </>
+                  );
                 })()
               ) : searchPickerMode === 'line' ? (
                 (() => {
@@ -3393,6 +5474,236 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     );
                   });
                 })()
+              ) : searchPickerMode === 'location' ? (
+                (() => {
+                  const q = pickerSearchQuery.trim().toLowerCase();
+                  const matchesPickerFilter = (itemSections?: string[]) => {
+                    if (effectiveEntrySection) {
+                      return matchesSectionScope(itemSections, effectiveEntrySection);
+                    }
+                    if (pickerSectionFilter === 'ALL') return true;
+                    if (pickerSectionFilter === '__SHARED__') {
+                      return normalizeSectionNames(itemSections).length === 0;
+                    }
+                    return matchesSectionScope(itemSections, pickerSectionFilter);
+                  };
+                  const filtered = effectiveCatalogLocations
+                    .filter(
+                      (loc) =>
+                        (showInactiveLocationsForTest || loc.active) &&
+                        (showInactiveLocationsForTest || matchesPickerFilter(loc.sectionNames)) &&
+                        (!q || loc.name.toLowerCase().includes(q))
+                    )
+                    .sort((a, b) => (a.active === b.active ? 0 : a.active ? -1 : 1));
+
+                  if (filtered.length === 0) {
+                    return (
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
+                        {effectiveEntrySection
+                          ? `No active locations found for ${effectiveEntrySection}.`
+                          : 'No matching location found in Models & Parts.'}
+                      </div>
+                    );
+                  }
+
+                  return filtered.map((loc) => {
+                    const isSectionAllowed = matchesSectionScope(
+                      loc.sectionNames,
+                      effectiveEntrySection
+                    );
+                    const isBlocked = !loc.active || !isSectionAllowed;
+                    const isSelected = stage.trim().toLowerCase() === loc.name.toLowerCase();
+                    const secLabels = normalizeSectionNames(loc.sectionNames);
+                    const entryCount = notes.filter(
+                      (n) => (n.stage ?? '').toLowerCase() === loc.name.toLowerCase()
+                    ).length;
+                    return (
+                      <button
+                        key={loc.id}
+                        type="button"
+                        disabled={isBlocked && !showInactiveLocationsForTest}
+                        onClick={() => {
+                          setStage(loc.name);
+                          setSearchPickerMode(null);
+                        }}
+                        className={`flex min-h-[48px] w-full items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
+                          isBlocked
+                            ? 'border-red-200 bg-red-50/50 text-slate-600 cursor-pointer'
+                            : isSelected
+                              ? 'border-blue-600 bg-blue-50 text-blue-950 cursor-pointer'
+                              : 'border-slate-200 bg-white text-slate-900 hover:bg-slate-50 cursor-pointer'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-semibold">{loc.name}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {secLabels.length > 0 ? secLabels.join(', ') : 'All Sections'} ·{' '}
+                            {entryCount} logged {entryCount === 1 ? 'entry' : 'entries'}
+                          </div>
+                        </div>
+                        <span
+                          className={`text-xs font-semibold whitespace-nowrap shrink-0 ${
+                            isBlocked ? 'text-red-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          {!loc.active
+                            ? 'Inactive'
+                            : !isSectionAllowed
+                              ? 'Other Section'
+                              : 'Active'}
+                        </span>
+                      </button>
+                    );
+                  });
+                })()
+              ) : searchPickerMode === 'defectDescription' ? (
+                (() => {
+                  const q = pickerSearchQuery.trim().toLowerCase();
+                  const matchesPickerFilter = (itemSections?: string[]) => {
+                    if (effectiveEntrySection) {
+                      return matchesSectionScope(itemSections, effectiveEntrySection);
+                    }
+                    if (pickerSectionFilter === 'ALL') return true;
+                    if (pickerSectionFilter === '__SHARED__') {
+                      return normalizeSectionNames(itemSections).length === 0;
+                    }
+                    return matchesSectionScope(itemSections, pickerSectionFilter);
+                  };
+                  const filtered = defectDescriptions
+                    .filter(
+                      (d) =>
+                        (showInactiveDefectDescriptionsForTest || d.active) &&
+                        (showInactiveDefectDescriptionsForTest ||
+                          matchesPickerFilter(d.sectionNames)) &&
+                        (!q || d.name.toLowerCase().includes(q))
+                    )
+                    .sort((a, b) => (a.active === b.active ? 0 : a.active ? -1 : 1));
+
+                  if (filtered.length === 0) {
+                    return (
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
+                        {defectDescriptions.length === 0
+                          ? 'No Defect Descriptions added yet. Ask Admin to add them in Models & Parts → Defect Descriptions.'
+                          : effectiveEntrySection
+                            ? `No active defect descriptions found for ${effectiveEntrySection}.`
+                            : 'No matching defect description found in Models & Parts.'}
+                      </div>
+                    );
+                  }
+
+                  const quickRecentDescs = !q ? recentDefectReasons : [];
+                  return (
+                    <>
+                      {quickRecentDescs.length > 0 && (
+                        <div className="mb-2 rounded-lg border border-slate-200 bg-slate-50 p-2">
+                          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                            Recent Quick Pick
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {quickRecentDescs.map((reason) => (
+                              <button
+                                key={`recent-d-${reason}`}
+                                type="button"
+                                onClick={() => {
+                                  const targetRow = activeMultiRowIndex;
+                                  if (targetRow !== null) {
+                                    handleMultiRowFieldChange(
+                                      targetRow,
+                                      'dispositionReason',
+                                      reason
+                                    );
+                                  } else {
+                                    setDispositionReason(reason);
+                                  }
+                                  setSearchPickerMode(null);
+                                  setActiveMultiRowIndex(null);
+                                  if (targetRow !== null) {
+                                    window.setTimeout(
+                                      () => advanceMultiToNextRow(targetRow, 'reason'),
+                                      40
+                                    );
+                                  }
+                                }}
+                                className="min-h-[36px] rounded-md border border-blue-200 bg-white px-2.5 py-1 text-xs font-semibold text-blue-900 hover:bg-blue-50 cursor-pointer"
+                              >
+                                {reason}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {filtered.map((desc) => {
+                        const isSectionAllowed = matchesSectionScope(
+                          desc.sectionNames,
+                          effectiveEntrySection
+                        );
+                        const isBlocked = !desc.active || !isSectionAllowed;
+                        const isSelected =
+                          pickerDefectDescription.trim().toLowerCase() ===
+                          desc.name.trim().toLowerCase();
+                        const secLabels = normalizeSectionNames(desc.sectionNames);
+                        const entryCount = notes.filter(
+                          (n) =>
+                            n.dispositionReason.trim().toLowerCase() ===
+                            desc.name.trim().toLowerCase()
+                        ).length;
+                        return (
+                          <button
+                            key={desc.id}
+                            type="button"
+                            disabled={isBlocked && !showInactiveDefectDescriptionsForTest}
+                            onClick={() => {
+                              const targetRow = activeMultiRowIndex;
+                              if (targetRow !== null) {
+                                handleMultiRowFieldChange(
+                                  targetRow,
+                                  'dispositionReason',
+                                  desc.name
+                                );
+                              } else {
+                                setDispositionReason(desc.name);
+                              }
+                              setSearchPickerMode(null);
+                              setActiveMultiRowIndex(null);
+                              if (targetRow !== null) {
+                                window.setTimeout(
+                                  () => advanceMultiToNextRow(targetRow, 'reason'),
+                                  40
+                                );
+                              }
+                            }}
+                            className={`flex min-h-[48px] w-full items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
+                              isBlocked
+                                ? 'border-red-200 bg-red-50/50 text-slate-600 cursor-pointer'
+                                : isSelected
+                                  ? 'border-blue-600 bg-blue-50 text-blue-950 cursor-pointer'
+                                  : 'border-slate-200 bg-white text-slate-900 hover:bg-slate-50 cursor-pointer'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate text-sm font-semibold">{desc.name}</div>
+                              <div className="text-[11px] text-slate-500">
+                                {secLabels.length > 0 ? secLabels.join(', ') : 'All Sections'} ·{' '}
+                                {entryCount} logged {entryCount === 1 ? 'entry' : 'entries'}
+                              </div>
+                            </div>
+                            <span
+                              className={`text-xs font-semibold whitespace-nowrap shrink-0 ${
+                                isBlocked ? 'text-red-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {!desc.active
+                                ? 'Inactive'
+                                : !isSectionAllowed
+                                  ? 'Other Section'
+                                  : 'Active'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </>
+                  );
+                })()
               ) : (
                 (() => {
                   const q = pickerSearchQuery.trim().toLowerCase();
@@ -3425,56 +5736,109 @@ export const DefectNotesView: React.FC<DefectNotesViewProps> = ({
                     );
                   }
 
-                  return filtered.map((sec) => {
-                    const isSectionAllowed = matchesSectionScope(
-                      sec.sectionNames,
-                      effectiveEntrySection
-                    );
-                    const isBlocked = !sec.active || !isSectionAllowed;
-                    const isSelected =
-                      responsibleSection.trim().toLowerCase() === sec.name.toLowerCase();
-                    const secLabels = normalizeSectionNames(sec.sectionNames);
-                    const entryCount = notes.filter(
-                      (n) => n.responsibleSection.toLowerCase() === sec.name.toLowerCase()
-                    ).length;
-                    return (
-                      <button
-                        key={sec.id}
-                        type="button"
-                        disabled={isBlocked && !showInactiveSectionsForTest}
-                        onClick={() => {
-                          setResponsibleSection(sec.name);
-                          setSearchPickerMode(null);
-                        }}
-                        className={`flex min-h-[48px] w-full items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
-                          isBlocked
-                            ? 'border-red-200 bg-red-50/50 text-slate-600 cursor-pointer'
-                            : isSelected
-                              ? 'border-blue-600 bg-blue-50 text-blue-950 cursor-pointer'
-                              : 'border-slate-200 bg-white text-slate-900 hover:bg-slate-50 cursor-pointer'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-semibold">{sec.name}</div>
-                          <div className="text-[11px] text-slate-500">
-                            {secLabels.length > 0 ? secLabels.join(', ') : 'All Sections'} ·{' '}
-                            {entryCount} logged {entryCount === 1 ? 'entry' : 'entries'}
+                  const quickRecentSections = !q ? recentSectionPicks : [];
+                  return (
+                    <>
+                      {quickRecentSections.length > 0 && (
+                        <div className="mb-2 rounded-lg border border-slate-200 bg-slate-50 p-2">
+                          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                            Recent Quick Pick
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {quickRecentSections.map((rSec) => (
+                              <button
+                                key={`recent-s-${rSec.id}`}
+                                type="button"
+                                onClick={() => {
+                                  const targetRow = activeMultiRowIndex;
+                                  if (targetRow !== null) {
+                                    handleMultiRowFieldChange(
+                                      targetRow,
+                                      'responsibleSection',
+                                      rSec.name
+                                    );
+                                  } else {
+                                    setResponsibleSection(rSec.name);
+                                  }
+                                  setSearchPickerMode(null);
+                                  setActiveMultiRowIndex(null);
+                                  if (targetRow !== null) {
+                                    window.setTimeout(() => focusMultiCell(targetRow, 'reason'), 40);
+                                  }
+                                }}
+                                className="min-h-[36px] rounded-md border border-blue-200 bg-white px-2.5 py-1 text-xs font-semibold text-blue-900 hover:bg-blue-50 cursor-pointer"
+                              >
+                                {rSec.name}
+                              </button>
+                            ))}
                           </div>
                         </div>
-                        <span
-                          className={`text-xs font-semibold whitespace-nowrap shrink-0 ${
-                            isBlocked ? 'text-red-700' : 'text-emerald-700'
-                          }`}
-                        >
-                          {!sec.active
-                            ? 'Inactive'
-                            : !isSectionAllowed
-                              ? 'Other Section'
-                              : 'Active'}
-                        </span>
-                      </button>
-                    );
-                  });
+                      )}
+                      {filtered.map((sec) => {
+                        const isSectionAllowed = matchesSectionScope(
+                          sec.sectionNames,
+                          effectiveEntrySection
+                        );
+                        const isBlocked = !sec.active || !isSectionAllowed;
+                        const isSelected =
+                          pickerResponsibleSection.trim().toLowerCase() === sec.name.toLowerCase();
+                        const secLabels = normalizeSectionNames(sec.sectionNames);
+                        const entryCount = notes.filter(
+                          (n) => n.responsibleSection.toLowerCase() === sec.name.toLowerCase()
+                        ).length;
+                        return (
+                          <button
+                            key={sec.id}
+                            type="button"
+                            disabled={isBlocked && !showInactiveSectionsForTest}
+                            onClick={() => {
+                              const targetRow = activeMultiRowIndex;
+                              if (targetRow !== null) {
+                                handleMultiRowFieldChange(
+                                  targetRow,
+                                  'responsibleSection',
+                                  sec.name
+                                );
+                              } else {
+                                setResponsibleSection(sec.name);
+                              }
+                              setSearchPickerMode(null);
+                              setActiveMultiRowIndex(null);
+                              if (targetRow !== null) {
+                                window.setTimeout(() => focusMultiCell(targetRow, 'reason'), 40);
+                              }
+                            }}
+                            className={`flex min-h-[48px] w-full items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
+                              isBlocked
+                                ? 'border-red-200 bg-red-50/50 text-slate-600 cursor-pointer'
+                                : isSelected
+                                  ? 'border-blue-600 bg-blue-50 text-blue-950 cursor-pointer'
+                                  : 'border-slate-200 bg-white text-slate-900 hover:bg-slate-50 cursor-pointer'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate text-sm font-semibold">{sec.name}</div>
+                              <div className="text-[11px] text-slate-500">
+                                {secLabels.length > 0 ? secLabels.join(', ') : 'All Sections'} ·{' '}
+                                {entryCount} logged {entryCount === 1 ? 'entry' : 'entries'}
+                              </div>
+                            </div>
+                            <span
+                              className={`text-xs font-semibold whitespace-nowrap shrink-0 ${
+                                isBlocked ? 'text-red-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {!sec.active
+                                ? 'Inactive'
+                                : !isSectionAllowed
+                                  ? 'Other Section'
+                                  : 'Active'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </>
+                  );
                 })()
               )}
             </div>

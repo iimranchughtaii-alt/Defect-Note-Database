@@ -316,6 +316,122 @@
         "updatedAt"
       ]
     },
+    "LocationSpec": {
+      "title": "LocationSpec",
+      "description": "Inspection location specification (e.g. Before, After, or custom).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceOwnerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberUids": {
+          "type": "array"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "sectionNames": {
+          "type": "array",
+          "description": "Bounded list of login/department section names this location applies to (empty = all sections)."
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceOwnerId",
+        "memberUids",
+        "name",
+        "active",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DefectDescriptionSpec": {
+      "title": "DefectDescriptionSpec",
+      "description": "Validated defect description catalog entry.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceOwnerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberUids": {
+          "type": "array"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 500
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "sectionNames": {
+          "type": "array",
+          "description": "Bounded list of login/department section names this defect description applies to (empty = all sections)."
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceOwnerId",
+        "memberUids",
+        "name",
+        "active",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "DefectNote": {
       "title": "DefectNote",
       "description": "Shop-floor QC defect entry record synced in real time to the main office PC.",
@@ -369,7 +485,9 @@
         },
         "stage": {
           "type": "string",
-          "enum": ["Before", "After"]
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Inspection location (e.g. Before, After, or custom validated location)."
         },
         "disposition": {
           "type": "string",
@@ -776,6 +894,14 @@
     "/workspaces/{workspaceId}/lines/{lineId}": {
       "schema": { "$ref": "#/entities/ProductionLineSpec" },
       "description": "Production lines scoped to a QC workspace."
+    },
+    "/workspaces/{workspaceId}/locations/{locationId}": {
+      "schema": { "$ref": "#/entities/LocationSpec" },
+      "description": "Inspection locations scoped to a QC workspace."
+    },
+    "/workspaces/{workspaceId}/defectDescriptions/{defectDescriptionId}": {
+      "schema": { "$ref": "#/entities/DefectDescriptionSpec" },
+      "description": "Validated defect descriptions scoped to a QC workspace."
     },
     "/workspaces/{workspaceId}/notes/{noteId}": {
       "schema": { "$ref": "#/entities/DefectNote" },

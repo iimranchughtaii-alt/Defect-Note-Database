@@ -32,6 +32,7 @@ function createPersistentFirestore(): Firestore {
     return initializeFirestore(
       app,
       {
+        experimentalAutoDetectLongPolling: true,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -43,6 +44,7 @@ function createPersistentFirestore(): Firestore {
       return initializeFirestore(
         app,
         {
+          experimentalAutoDetectLongPolling: true,
           localCache: persistentLocalCache({
             tabManager: persistentSingleTabManager({}),
           }),
@@ -139,11 +141,18 @@ export function handleFirestoreError(
 }
 
 export async function testConnection(): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+      if (!firebaseConfig?.apiKey || !firebaseConfig?.projectId || !firebaseConfig?.firestoreDatabaseId) {
+        console.error('Please check your Firebase configuration.');
+      } else {
+        console.warn('Firestore backend temporarily unreachable; operating with local offline cache.');
+      }
     }
   }
 }

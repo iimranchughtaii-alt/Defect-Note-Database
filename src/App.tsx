@@ -10,6 +10,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   GitBranch,
   Info,
   Link2,
@@ -27,8 +28,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  INITIAL_DEFECT_DESCRIPTIONS,
   INITIAL_DEFECT_NOTES,
   INITIAL_LINES,
+  INITIAL_LOCATIONS,
   INITIAL_MODELS,
   INITIAL_PARTS,
   INITIAL_SECTIONS,
@@ -38,7 +41,9 @@ import {
   ChangeRequestSpec,
   ChangeRequestStatus,
   ChangeRequestType,
+  DefectDescriptionSpec,
   DefectNote,
+  LocationSpec,
   PartSpec,
   ProductModel,
   ProductionLineSpec,
@@ -95,9 +100,11 @@ import {
   addDefectNoteToCloud,
   createChangeRequestInCloud,
   createSectionAccountInCloud,
+  deleteDefectDescriptionFromCloud,
   deleteDefectNoteFromCloud,
   deleteDefectNotesBatchFromCloud,
   deleteLineFromCloud,
+  deleteLocationFromCloud,
   deleteModelFromCloud,
   deletePartFromCloud,
   deleteSectionAccountFromCloud,
@@ -106,7 +113,9 @@ import {
   ensureUserWorkspace,
   getUserWorkspaceLinkDetailed,
   isOfflineOrNetworkError,
+  saveDefectDescriptionToCloud,
   saveLineToCloud,
+  saveLocationToCloud,
   saveModelToCloud,
   savePartToCloud,
   saveSectionToCloud,
@@ -125,13 +134,15 @@ import {
   verifyWorkspaceMembershipDetailed,
 } from './services/qcCloudSync';
 
-type WorkspaceTab = 'dashboard' | 'defects' | 'summary' | 'validation' | 'settings' | 'github';
+type WorkspaceTab = 'dashboard' | 'defects' | 'ledger' | 'summary' | 'validation' | 'settings' | 'github';
 
 const STORAGE_KEYS = {
   models: 'linespec_qc_models_v7',
   parts: 'linespec_qc_parts_v7',
   sections: 'linespec_qc_sections_v7',
   lines: 'royal_fan_qc_lines_v1',
+  locations: 'royal_fan_qc_locations_v1',
+  defectDescriptions: 'royal_fan_qc_defect_descriptions_v1',
   notes: 'linespec_qc_notes_v7',
   snapshots: 'linespec_qc_snapshots_v7',
   changeRequests: 'royal_fan_qc_change_requests_v1',
@@ -205,6 +216,10 @@ function formatDefectCode(num: number): string {
   return String(safe).padStart(4, '0');
 }
 
+function normalizeSectionSerialKey(sectionName: string): string {
+  return sectionName.trim().toLowerCase() || '__default__';
+}
+
 function computeNextAutoSerial(existingNotes: DefectNote[], currentNextSerial: number): number {
   let maxExisting = 0;
   for (const n of existingNotes) {
@@ -214,6 +229,21 @@ function computeNextAutoSerial(existingNotes: DefectNote[], currentNextSerial: n
   }
   const base = Number.isFinite(currentNextSerial) && currentNextSerial >= 1 ? Math.floor(currentNextSerial) : 1;
   return Math.max(base, maxExisting + 1);
+}
+
+function computeNextSectionAutoSerial(
+  existingNotes: DefectNote[],
+  sectionName: string
+): number {
+  const targetKey = normalizeSectionSerialKey(sectionName);
+  let maxExisting = 0;
+  for (const n of existingNotes) {
+    if (normalizeSectionSerialKey(n.sectionName || '') !== targetKey) continue;
+    if (n.defectCode && /^\d+$/.test(n.defectCode.trim())) {
+      maxExisting = Math.max(maxExisting, parseInt(n.defectCode.trim(), 10));
+    }
+  }
+  return maxExisting + 1;
 }
 
 function loadInitialNotes(): DefectNote[] {
@@ -345,6 +375,12 @@ export function App() {
   const [lines, setLines] = useState<ProductionLineSpec[]>(() =>
     loadStored(STORAGE_KEYS.lines, INITIAL_LINES)
   );
+  const [locations, setLocations] = useState<LocationSpec[]>(() =>
+    loadStored(STORAGE_KEYS.locations, INITIAL_LOCATIONS)
+  );
+  const [defectDescriptions, setDefectDescriptions] = useState<DefectDescriptionSpec[]>(() =>
+    loadStored(STORAGE_KEYS.defectDescriptions, INITIAL_DEFECT_DESCRIPTIONS)
+  );
   const [notes, setNotes] = useState<DefectNote[]>(() => loadInitialNotes());
   const [nextSerial, setNextSerial] = useState<number>(() =>
     loadInitialNextSerial(loadInitialNotes())
@@ -413,6 +449,7 @@ export function App() {
   const sectionLockRef = useRef<string | null>(null);
   const offlineQueueRef = useRef<OfflineQueueItem[]>(offlineQueue);
   const isSyncingQueueRef = useRef(false);
+  const inFlightQueueIdsRef = useRef<Set<string>>(new Set());
   const cloudUserRef = useRef<CloudUserInfo | null>(cloudUser);
   const cloudWorkspaceRef = useRef<CloudWorkspaceDoc | null>(cloudWorkspace);
   const usingOfflineSessionCacheRef = useRef(false);
@@ -439,6 +476,8 @@ export function App() {
     parts,
     sections,
     lines,
+    locations,
+    defectDescriptions,
     notes,
     snapshots,
   });
@@ -451,6 +490,8 @@ export function App() {
     parts,
     sections,
     lines,
+    locations,
+    defectDescriptions,
     notes,
     snapshots,
   };
@@ -459,7 +500,7 @@ export function App() {
     throw cloudFatalError;
   }
 
-  const withServerTimeout = async <T,>(promise: Promise<T>, timeoutMs = 6000): Promise<T> => {
+  const withServerTimeout = async <T,>(promise: Promise<T>, timeoutMs = 12000): Promise<T> => {
     let timerId: number | undefined;
     try {
       return await Promise.race([
@@ -537,6 +578,18 @@ export function App() {
       case 'deleteLine':
         await deleteLineFromCloud(ws, item.lineId);
         return;
+      case 'saveLocation':
+        await saveLocationToCloud(ws, uid, item.location);
+        return;
+      case 'deleteLocation':
+        await deleteLocationFromCloud(ws, item.locationId);
+        return;
+      case 'saveDefectDescription':
+        await saveDefectDescriptionToCloud(ws, uid, item.defectDescription);
+        return;
+      case 'deleteDefectDescription':
+        await deleteDefectDescriptionFromCloud(ws, item.defectDescriptionId);
+        return;
       case 'updateActiveSection':
         await updateWorkspaceSectionInCloud(ws, item.activeSection);
         return;
@@ -578,8 +631,10 @@ export function App() {
       const snapshotQueue = [...offlineQueueRef.current];
       for (const item of snapshotQueue) {
         if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+        if (inFlightQueueIdsRef.current.has(item.id)) continue;
+        inFlightQueueIdsRef.current.add(item.id);
         try {
-          await withServerTimeout(executeOfflineQueueItem(ws, user.uid, item), 7000);
+          await withServerTimeout(executeOfflineQueueItem(ws, user.uid, item), 12000);
           syncedCount += 1;
           setOfflineQueue((prev) => {
             const next = prev.filter((q) => q.id !== item.id);
@@ -628,6 +683,8 @@ export function App() {
             break;
           }
           break;
+        } finally {
+          inFlightQueueIdsRef.current.delete(item.id);
         }
       }
       if (syncedCount > 0 && !silent) {
@@ -689,6 +746,7 @@ export function App() {
   const enqueueAndSyncMutation = (item: OfflineQueueItem, notifyWhenOffline = false) => {
     setOfflineQueue((prev) => {
       const next = enqueueOfflineQueueItem(prev, item);
+      offlineQueueRef.current = next;
       saveOfflineQueue(next);
       return next;
     });
@@ -704,7 +762,12 @@ export function App() {
       return;
     }
 
-    void withServerTimeout(executeOfflineQueueItem(ws, user.uid, item), 6000)
+    if (isSyncingQueueRef.current || inFlightQueueIdsRef.current.has(item.id)) {
+      return;
+    }
+
+    inFlightQueueIdsRef.current.add(item.id);
+    void withServerTimeout(executeOfflineQueueItem(ws, user.uid, item), 12000)
       .then(() => {
         setOfflineQueue((prev) => {
           const next = prev.filter((q) => q.id !== item.id);
@@ -740,6 +803,9 @@ export function App() {
         } else if (notifyWhenOffline) {
           notify('Saved Locally', 'Server unreachable; queued on this device to sync later.', 'success');
         }
+      })
+      .finally(() => {
+        inFlightQueueIdsRef.current.delete(item.id);
       });
   };
 
@@ -792,6 +858,37 @@ export function App() {
           ),
         onLines: (list) =>
           setLines(mergeCatalogWithOfflineQueue({ lines: list }, offlineQueueRef.current).lines ?? list),
+        onLocations: (list) => {
+          const merged =
+            mergeCatalogWithOfflineQueue({ locations: list }, offlineQueueRef.current).locations ??
+            list;
+          setLocations(merged);
+          if (ws.ownerId === uid && list.length === 0) {
+            const seedFlagKey = `royal_fan_qc_loc_seeded_${ws.workspaceId}`;
+            let alreadySeeded = false;
+            try {
+              alreadySeeded = Boolean(localStorage.getItem(seedFlagKey));
+            } catch {
+              // ignore storage errors
+            }
+            if (!alreadySeeded) {
+              try {
+                localStorage.setItem(seedFlagKey, '1');
+              } catch {
+                // ignore storage errors
+              }
+              const nowIso = new Date().toISOString();
+              for (const loc of INITIAL_LOCATIONS) {
+                void saveLocationToCloud(ws, uid, { ...loc, updatedAt: nowIso }).catch(() => {});
+              }
+            }
+          }
+        },
+        onDefectDescriptions: (list) =>
+          setDefectDescriptions(
+            mergeCatalogWithOfflineQueue({ defectDescriptions: list }, offlineQueueRef.current)
+              .defectDescriptions ?? list
+          ),
         onNotes: (list) => {
           const merged = mergeNotesWithOfflineQueue(list, offlineQueueRef.current);
           setNotes(merged);
@@ -1463,6 +1560,26 @@ export function App() {
     });
     if (updatedSections.length > 0) setSections(nextSections);
 
+    const updatedLocations: LocationSpec[] = [];
+    const nextLocations = locations.map((loc) => {
+      const res = replaceSectionList(loc.sectionNames);
+      if (!res.changed) return loc;
+      const nextLoc = { ...loc, sectionNames: res.next, updatedAt: nowIso };
+      updatedLocations.push(nextLoc);
+      return nextLoc;
+    });
+    if (updatedLocations.length > 0) setLocations(nextLocations);
+
+    const updatedDefectDescriptions: DefectDescriptionSpec[] = [];
+    const nextDefectDescriptions = defectDescriptions.map((desc) => {
+      const res = replaceSectionList(desc.sectionNames);
+      if (!res.changed) return desc;
+      const nextDesc = { ...desc, sectionNames: res.next, updatedAt: nowIso };
+      updatedDefectDescriptions.push(nextDesc);
+      return nextDesc;
+    });
+    if (updatedDefectDescriptions.length > 0) setDefectDescriptions(nextDefectDescriptions);
+
     const updatedNotes: DefectNote[] = [];
     const nextNotes = notes.map((n) => {
       if ((n.sectionName ?? '').trim().toLowerCase() !== oldLower) return n;
@@ -1498,6 +1615,12 @@ export function App() {
         }
         for (const s of updatedSections) {
           await saveSectionToCloud(cloudWorkspace, cloudUser.uid, s);
+        }
+        for (const loc of updatedLocations) {
+          await saveLocationToCloud(cloudWorkspace, cloudUser.uid, loc);
+        }
+        for (const desc of updatedDefectDescriptions) {
+          await saveDefectDescriptionToCloud(cloudWorkspace, cloudUser.uid, desc);
         }
         for (const n of updatedNotes) {
           await updateDefectNoteInCloud(cloudWorkspace, n.id, n);
@@ -1592,6 +1715,44 @@ export function App() {
     });
     if (sectionsToUpdate.length > 0) setSections(nextSections);
 
+    const locationsToDelete: LocationSpec[] = [];
+    const locationsToUpdate: LocationSpec[] = [];
+    const nextLocations: LocationSpec[] = [];
+    for (const loc of locations) {
+      const res = stripSection(loc.sectionNames);
+      if (!res.changed) {
+        nextLocations.push(loc);
+      } else if (res.becameEmpty) {
+        locationsToDelete.push(loc);
+      } else {
+        const updated = { ...loc, sectionNames: res.next, updatedAt: nowIso };
+        locationsToUpdate.push(updated);
+        nextLocations.push(updated);
+      }
+    }
+    if (locationsToDelete.length > 0 || locationsToUpdate.length > 0) {
+      setLocations(nextLocations);
+    }
+
+    const defectDescriptionsToDelete: DefectDescriptionSpec[] = [];
+    const defectDescriptionsToUpdate: DefectDescriptionSpec[] = [];
+    const nextDefectDescriptions: DefectDescriptionSpec[] = [];
+    for (const desc of defectDescriptions) {
+      const res = stripSection(desc.sectionNames);
+      if (!res.changed) {
+        nextDefectDescriptions.push(desc);
+      } else if (res.becameEmpty) {
+        defectDescriptionsToDelete.push(desc);
+      } else {
+        const updated = { ...desc, sectionNames: res.next, updatedAt: nowIso };
+        defectDescriptionsToUpdate.push(updated);
+        nextDefectDescriptions.push(updated);
+      }
+    }
+    if (defectDescriptionsToDelete.length > 0 || defectDescriptionsToUpdate.length > 0) {
+      setDefectDescriptions(nextDefectDescriptions);
+    }
+
     if (activeSection.trim().toLowerCase() === targetLower) {
       handleChangeActiveSection('');
     }
@@ -1640,6 +1801,18 @@ export function App() {
         }
         for (const s of sectionsToUpdate) {
           await saveSectionToCloud(syncedWs, cloudUser.uid, s);
+        }
+        for (const loc of locationsToDelete) {
+          await deleteLocationFromCloud(syncedWs, loc.id);
+        }
+        for (const loc of locationsToUpdate) {
+          await saveLocationToCloud(syncedWs, cloudUser.uid, loc);
+        }
+        for (const desc of defectDescriptionsToDelete) {
+          await deleteDefectDescriptionFromCloud(syncedWs, desc.id);
+        }
+        for (const desc of defectDescriptionsToUpdate) {
+          await saveDefectDescriptionToCloud(syncedWs, cloudUser.uid, desc);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1882,6 +2055,14 @@ export function App() {
   }, [lines]);
 
   useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.locations, JSON.stringify(locations));
+  }, [locations]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.defectDescriptions, JSON.stringify(defectDescriptions));
+  }, [defectDescriptions]);
+
+  useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.notes, JSON.stringify(notes));
   }, [notes]);
 
@@ -2029,13 +2210,13 @@ export function App() {
       );
       return;
     }
-    // Strictly auto-assign sequential serial number (manual override disabled)
-    const assignedNumber = computeNextAutoSerial(notes, nextSerial);
-    const assignedCode = formatDefectCode(assignedNumber);
-    const nextSerialAfter = assignedNumber + 1;
-
+    // Strictly auto-assign independent sequential serial number per section (manual override disabled)
     const enforcedSection =
-      activeSection.trim() || userWorkspaceLink?.sectionName?.trim() || newNote.sectionName;
+      activeSection.trim() || userWorkspaceLink?.sectionName?.trim() || newNote.sectionName?.trim() || '';
+    const assignedNumber = computeNextSectionAutoSerial(notesRef.current, enforcedSection);
+    const assignedCode = formatDefectCode(assignedNumber);
+    const nextSerialAfter = Math.max(nextSerial, computeNextAutoSerial(notesRef.current, nextSerial));
+
     const noteWithCode: DefectNote = {
       ...newNote,
       sectionName: enforcedSection,
@@ -2044,6 +2225,7 @@ export function App() {
       enteredByUsername: currentUsername,
       ...(cloudUser?.uid ? { enteredByUid: cloudUser.uid } : {}),
     };
+    notesRef.current = [noteWithCode, ...notesRef.current];
     setNotes((prev) => [noteWithCode, ...prev]);
     setNextSerial(nextSerialAfter);
 
@@ -2054,6 +2236,64 @@ export function App() {
       note: noteWithCode,
       nextSerialAfter,
     });
+  };
+
+  const handleAddNotesBatch = (newNotes: DefectNote[]) => {
+    if (!isSectionUser) {
+      notify(
+        'Entry Restricted',
+        'Super Admin and Main Office Cloud cannot enter defect notes. Entry is only for Floor Users.',
+        'error'
+      );
+      return;
+    }
+    if (newNotes.length === 0) return;
+
+    const enforcedSection =
+      activeSection.trim() ||
+      userWorkspaceLink?.sectionName?.trim() ||
+      newNotes[0]?.sectionName?.trim() ||
+      '';
+    const assignedNumber = computeNextSectionAutoSerial(notesRef.current, enforcedSection);
+    const assignedCode = formatDefectCode(assignedNumber);
+    const nextSerialAfter = Math.max(nextSerial, computeNextAutoSerial(notesRef.current, nextSerial));
+
+    const preparedNotes: DefectNote[] = newNotes.map((note) => ({
+      ...note,
+      sectionName: enforcedSection,
+      defectCode: assignedCode,
+      enteredByInspector: currentInspectorName,
+      enteredByUsername: currentUsername,
+      ...(cloudUser?.uid ? { enteredByUid: cloudUser.uid } : {}),
+    }));
+
+    notesRef.current = [...preparedNotes, ...notesRef.current];
+    setNotes((prev) => [...preparedNotes, ...prev]);
+    setNextSerial(nextSerialAfter);
+
+    const nowIso = new Date().toISOString();
+    const batchItems: OfflineQueueItem[] = preparedNotes.map((noteWithCode) => ({
+      id: makeOfflineQueueId('add-note'),
+      createdAt: nowIso,
+      type: 'addNote',
+      note: noteWithCode,
+      nextSerialAfter,
+    }));
+
+    setOfflineQueue((prev) => {
+      let next = prev;
+      for (const item of batchItems) {
+        next = enqueueOfflineQueueItem(next, item);
+      }
+      offlineQueueRef.current = next;
+      saveOfflineQueue(next);
+      return next;
+    });
+
+    const online = typeof navigator === 'undefined' ? true : navigator.onLine;
+    if (cloudUserRef.current && cloudWorkspaceRef.current && online) {
+      void flushOfflineQueue(true);
+    }
   };
 
   const handleUpdateNote = (id: string, patch: Partial<DefectNote>) => {
@@ -2630,6 +2870,100 @@ export function App() {
     });
   };
 
+  const handleSaveLocation = (location: LocationSpec) => {
+    if (isSectionUser) {
+      notify(
+        'Admin Access Required',
+        'Floor users cannot add or edit Locations.',
+        'error'
+      );
+      return;
+    }
+    setLocations((prev) => {
+      const exists = prev.some((loc) => loc.id === location.id);
+      if (exists) return prev.map((loc) => (loc.id === location.id ? location : loc));
+      return [location, ...prev];
+    });
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('save-loc'),
+      createdAt: new Date().toISOString(),
+      type: 'saveLocation',
+      location,
+    });
+  };
+
+  const handleDeleteLocation = (locationId: string) => {
+    if (isSectionUser) {
+      notify(
+        'Admin Access Required',
+        'Floor users cannot delete Locations.',
+        'error'
+      );
+      return;
+    }
+    const target = locations.find((loc) => loc.id === locationId);
+    setLocations((prev) => prev.filter((loc) => loc.id !== locationId));
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('del-loc'),
+      createdAt: new Date().toISOString(),
+      type: 'deleteLocation',
+      locationId,
+    });
+    notify(
+      'Location Deleted',
+      target ? `"${target.name}" removed from Locations registry.` : 'Location removed.',
+      'success'
+    );
+  };
+
+  const handleSaveDefectDescription = (defectDescription: DefectDescriptionSpec) => {
+    if (isSectionUser) {
+      notify(
+        'Admin Access Required',
+        'Floor users cannot add or edit Defect Descriptions.',
+        'error'
+      );
+      return;
+    }
+    setDefectDescriptions((prev) => {
+      const exists = prev.some((d) => d.id === defectDescription.id);
+      if (exists) return prev.map((d) => (d.id === defectDescription.id ? defectDescription : d));
+      return [defectDescription, ...prev];
+    });
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('save-desc'),
+      createdAt: new Date().toISOString(),
+      type: 'saveDefectDescription',
+      defectDescription,
+    });
+  };
+
+  const handleDeleteDefectDescription = (defectDescriptionId: string) => {
+    if (isSectionUser) {
+      notify(
+        'Admin Access Required',
+        'Floor users cannot delete Defect Descriptions.',
+        'error'
+      );
+      return;
+    }
+    const target = defectDescriptions.find((d) => d.id === defectDescriptionId);
+    setDefectDescriptions((prev) => prev.filter((d) => d.id !== defectDescriptionId));
+    enqueueAndSyncMutation({
+      id: makeOfflineQueueId('del-desc'),
+      createdAt: new Date().toISOString(),
+      type: 'deleteDefectDescription',
+      defectDescriptionId,
+    });
+    notify(
+      'Defect Description Deleted',
+      target
+        ? `"${target.name}" removed from Defect Descriptions registry.`
+        : 'Defect Description removed.',
+      'success'
+    );
+  };
+
   const handleSaveSnapshot = (snap: SavedSummarySnapshot) => {
     setSnapshots((prev) => [snap, ...prev]);
     enqueueAndSyncMutation({
@@ -2691,6 +3025,8 @@ export function App() {
     setParts(INITIAL_PARTS);
     setSections(INITIAL_SECTIONS);
     setLines(INITIAL_LINES);
+    setLocations(INITIAL_LOCATIONS);
+    setDefectDescriptions(INITIAL_DEFECT_DESCRIPTIONS);
     setNotes(INITIAL_DEFECT_NOTES);
     setNextSerial(1);
     setSnapshots([]);
@@ -2781,7 +3117,12 @@ export function App() {
     if (!isAIStudio && activeTab === 'github') {
       setActiveTab('defects');
     }
-    if (isSectionUser && (activeTab === 'validation' || activeTab === 'github')) {
+    if (
+      isSectionUser &&
+      activeTab !== 'defects' &&
+      activeTab !== 'ledger' &&
+      activeTab !== 'settings'
+    ) {
       setActiveTab('defects');
     }
     if (activeTab !== 'validation') {
@@ -2796,20 +3137,20 @@ export function App() {
     activeTab === 'dashboard'
       ? 'QC Dashboard'
       : activeTab === 'defects'
-      ? isSectionUser
-        ? 'Entry'
-        : 'Defect Notes'
-      : activeTab === 'summary'
         ? isSectionUser
-          ? 'Summary'
-          : 'Summary Builder'
-        : activeTab === 'validation'
-          ? 'Models & Parts'
-          : activeTab === 'settings'
-            ? isSectionUser
-              ? 'Cloud Setting'
-              : 'Settings & Security'
-            : 'GitHub & Workflow';
+          ? 'Entry'
+          : 'Defect Notes'
+        : activeTab === 'ledger'
+          ? 'QC Ledger'
+          : activeTab === 'summary'
+            ? 'Summary Builder'
+            : activeTab === 'validation'
+              ? 'Models & Parts'
+              : activeTab === 'settings'
+                ? isSectionUser
+                  ? 'Cloud'
+                  : 'Settings & Security'
+                : 'GitHub & Workflow';
 
   return (
     <div className="min-h-screen bg-[#f4f6f9] text-slate-900 md:flex">
@@ -2835,21 +3176,23 @@ export function App() {
         </div>
 
         <nav className="flex-1 space-y-1.5 p-4" aria-label="Workspace sections">
-          <button
-            type="button"
-            onClick={() => setActiveTab('dashboard')}
-            className={`flex min-h-[44px] w-full items-center justify-between rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
-              activeTab === 'dashboard'
-                ? 'bg-blue-700 text-white shadow-xs'
-                : 'text-slate-300 hover:bg-white/10 hover:text-white'
-            }`}
-          >
-            <span className="flex items-center gap-2.5 whitespace-nowrap">
-              <LayoutDashboard className="h-4 w-4 shrink-0" />
-              <span>QC Dashboard</span>
-            </span>
-            <span className={`font-mono text-xs tabular-nums ${activeTab === 'dashboard' ? 'text-blue-100' : 'text-slate-400'}`}>Live</span>
-          </button>
+          {!isSectionUser && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('dashboard')}
+              className={`flex min-h-[44px] w-full items-center justify-between rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+                activeTab === 'dashboard'
+                  ? 'bg-blue-700 text-white shadow-xs'
+                  : 'text-slate-300 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <span className="flex items-center gap-2.5 whitespace-nowrap">
+                <LayoutDashboard className="h-4 w-4 shrink-0" />
+                <span>QC Dashboard</span>
+              </span>
+              <span className={`font-mono text-xs tabular-nums ${activeTab === 'dashboard' ? 'text-blue-100' : 'text-slate-400'}`}>Live</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setActiveTab('defects')}
@@ -2863,43 +3206,71 @@ export function App() {
               <ClipboardList className="h-4 w-4 shrink-0" />
               <span>{isSectionUser ? 'Entry' : 'Defect Notes'}</span>
             </span>
-            <span className="flex items-center gap-1.5">
-              {!isSectionUser && pendingApprovalsCount > 0 && (
-                <span className="rounded bg-amber-400 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-950 tabular-nums">
-                  {pendingApprovalsCount} req
+            {!isSectionUser && (
+              <span className="flex items-center gap-1.5">
+                {pendingApprovalsCount > 0 && (
+                  <span className="rounded bg-amber-400 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-950 tabular-nums">
+                    {pendingApprovalsCount} req
+                  </span>
+                )}
+                <span
+                  className={`font-mono text-xs tabular-nums ${
+                    activeTab === 'defects' ? 'text-blue-100' : 'text-slate-400'
+                  }`}
+                >
+                  {visibleNotesForUser.length}
                 </span>
-              )}
+              </span>
+            )}
+          </button>
+
+          {isSectionUser && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('ledger')}
+              className={`flex min-h-[44px] w-full items-center justify-between rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+                activeTab === 'ledger'
+                  ? 'bg-blue-700 text-white shadow-xs'
+                  : 'text-slate-300 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <span className="flex items-center gap-2.5 whitespace-nowrap">
+                <FileText className="h-4 w-4 shrink-0" />
+                <span>QC Ledger</span>
+              </span>
               <span
                 className={`font-mono text-xs tabular-nums ${
-                  activeTab === 'defects' ? 'text-blue-100' : 'text-slate-400'
+                  activeTab === 'ledger' ? 'text-blue-100' : 'text-slate-400'
                 }`}
               >
                 {visibleNotesForUser.length}
               </span>
-            </span>
-          </button>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('summary')}
-            className={`flex min-h-[44px] w-full items-center justify-between rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
-              activeTab === 'summary'
-                ? 'bg-blue-700 text-white shadow-xs'
-                : 'text-slate-300 hover:bg-white/10 hover:text-white'
-            }`}
-          >
-            <span className="flex items-center gap-2.5 whitespace-nowrap">
-              <BarChart3 className="h-4 w-4 shrink-0" />
-              <span>{isSectionUser ? 'Summary' : 'Summary Builder'}</span>
-            </span>
-            <span
-              className={`font-mono text-xs tabular-nums ${
-                activeTab === 'summary' ? 'text-blue-100' : 'text-slate-400'
+          {!isSectionUser && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('summary')}
+              className={`flex min-h-[44px] w-full items-center justify-between rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+                activeTab === 'summary'
+                  ? 'bg-blue-700 text-white shadow-xs'
+                  : 'text-slate-300 hover:bg-white/10 hover:text-white'
               }`}
             >
-              {snapshots.length}
-            </span>
-          </button>
+              <span className="flex items-center gap-2.5 whitespace-nowrap">
+                <BarChart3 className="h-4 w-4 shrink-0" />
+                <span>Summary Builder</span>
+              </span>
+              <span
+                className={`font-mono text-xs tabular-nums ${
+                  activeTab === 'summary' ? 'text-blue-100' : 'text-slate-400'
+                }`}
+              >
+                {snapshots.length}
+              </span>
+            </button>
+          )}
 
           {!isSectionUser && (
             <button
@@ -2920,7 +3291,8 @@ export function App() {
                   activeTab === 'validation' ? 'text-blue-100' : 'text-slate-400'
                 }`}
               >
-                {models.length}/{parts.length}/{sections.length}
+                {models.length}/{parts.length}/{sections.length}/{locations.length}/
+                {defectDescriptions.length}
               </span>
             </button>
           )}
@@ -2940,7 +3312,7 @@ export function App() {
               ) : (
                 <Settings className="h-4 w-4 shrink-0" />
               )}
-              <span>{isSectionUser ? 'Cloud Setting' : 'Settings'}</span>
+              <span>{isSectionUser ? 'Cloud' : 'Settings'}</span>
             </span>
             <span
               className={`text-[11px] font-medium ${
@@ -3172,7 +3544,7 @@ export function App() {
               <Info className="h-4 w-4 text-slate-600 shrink-0" />
               <span className="hidden sm:inline">Developer</span>
             </button>
-            {activeTab !== 'summary' && (
+            {!isSectionUser && activeTab !== 'summary' && (
               <button
                 type="button"
                 onClick={() => setActiveTab('summary')}
@@ -3225,7 +3597,7 @@ export function App() {
         {/* WORKSPACE BODY */}
         <main className="print-full flex-1 px-4 py-5 pb-24 sm:px-6 md:px-8 md:py-6 md:pb-10">
           <div className="mx-auto max-w-7xl">
-            {activeTab === 'dashboard' && (
+            {!isSectionUser && activeTab === 'dashboard' && (
               <DashboardView
                 notes={visibleNotesForUser}
                 models={models}
@@ -3234,27 +3606,38 @@ export function App() {
                 sections={sections}
                 activeSection={activeSection || userWorkspaceLink?.sectionName || ''}
                 inspectorName={currentInspectorName}
-                pendingApprovalsCount={isSectionUser ? 0 : pendingApprovalsCount}
+                pendingApprovalsCount={pendingApprovalsCount}
                 onOpenEntries={() => setActiveTab('defects')}
                 onOpenReports={() => setActiveTab('summary')}
               />
             )}
-            {activeTab === 'defects' && (
+            {(activeTab === 'defects' || (isSectionUser && activeTab === 'ledger')) && (
               <DefectNotesView
                 models={models}
                 parts={parts}
                 sections={sections}
                 lines={lines}
+                locations={locations}
+                defectDescriptions={defectDescriptions}
                 notes={visibleNotesForUser}
-                nextDefectCode={formatDefectCode(computeNextAutoSerial(notes, nextSerial))}
+                nextDefectCode={formatDefectCode(
+                  computeNextSectionAutoSerial(
+                    notes,
+                    isSectionUser ? activeSection || userWorkspaceLink?.sectionName || '' : activeSection
+                  )
+                )}
                 activeSection={activeSection}
                 isSectionLocked={isSectionUser}
+                floorSectionTab={
+                  isSectionUser ? (activeTab === 'ledger' ? 'ledger' : 'entry') : undefined
+                }
                 sectionAccounts={sectionAccounts}
                 security={effectiveSecurity}
                 currentUserUid={cloudUser?.uid}
                 currentInspectorName={currentInspectorName}
                 changeRequests={visibleChangeRequests}
                 onAddNote={handleAddNote}
+                onAddNotesBatch={handleAddNotesBatch}
                 onUpdateNote={handleUpdateNote}
                 onDeleteNote={handleDeleteNote}
                 onDeleteNotes={handleDeleteNotes}
@@ -3265,12 +3648,13 @@ export function App() {
               />
             )}
 
-            {activeTab === 'summary' && (
+            {!isSectionUser && activeTab === 'summary' && (
               <SummaryView
                 models={models}
                 parts={parts}
                 sections={sections}
                 lines={lines}
+                locations={locations}
                 lineEnabled={effectiveSecurity.lineEnabled}
                 notes={visibleNotesForUser}
                 activeSection={activeSection}
@@ -3289,6 +3673,8 @@ export function App() {
                 parts={parts}
                 sections={sections}
                 lines={lines}
+                locations={locations}
+                defectDescriptions={defectDescriptions}
                 lineEnabled={effectiveSecurity.lineEnabled}
                 notes={visibleNotesForUser}
                 activeSection={activeSection}
@@ -3304,9 +3690,13 @@ export function App() {
                 onSaveModel={handleSaveModel}
                 onSavePart={handleSavePart}
                 onSaveSection={handleSaveSection}
+                onSaveLocation={handleSaveLocation}
+                onSaveDefectDescription={handleSaveDefectDescription}
                 onDeleteModel={handleDeleteModel}
                 onDeletePart={handleDeletePart}
                 onDeleteSection={handleDeleteSectionItem}
+                onDeleteLocation={handleDeleteLocation}
+                onDeleteDefectDescription={handleDeleteDefectDescription}
               />
             )}
 
@@ -3353,7 +3743,7 @@ export function App() {
               />
             )}
 
-            {isAIStudio && activeTab === 'github' && <GitHubView />}
+            {isAIStudio && !isSectionUser && activeTab === 'github' && <GitHubView />}
 
             <footer className="no-print mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-4 text-xs text-slate-500">
               <div>
@@ -3381,20 +3771,22 @@ export function App() {
       <nav
         aria-label="Mobile navigation"
         className={`no-print fixed bottom-0 left-0 right-0 z-40 grid h-16 ${
-          isSectionUser ? 'grid-cols-4' : isAIStudio ? 'grid-cols-6' : 'grid-cols-5'
+          isSectionUser ? 'grid-cols-3' : isAIStudio ? 'grid-cols-6' : 'grid-cols-5'
         } border-t border-slate-200 bg-white/95 backdrop-blur-md md:hidden`}
       >
-        <button
-          type="button"
-          onClick={() => setActiveTab('dashboard')}
-          className={`relative flex min-h-[44px] flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
-            activeTab === 'dashboard' ? 'bg-blue-50/70 text-blue-700' : 'text-slate-500 hover:text-slate-900'
-          }`}
-        >
-          {activeTab === 'dashboard' && <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-blue-700" />}
-          <LayoutDashboard className="h-5 w-5" />
-          <span className="whitespace-nowrap">Dashboard</span>
-        </button>
+        {!isSectionUser && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('dashboard')}
+            className={`relative flex min-h-[44px] flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+              activeTab === 'dashboard' ? 'bg-blue-50/70 text-blue-700' : 'text-slate-500 hover:text-slate-900'
+            }`}
+          >
+            {activeTab === 'dashboard' && <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-blue-700" />}
+            <LayoutDashboard className="h-5 w-5" />
+            <span className="whitespace-nowrap">Dashboard</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={() => setActiveTab('defects')}
@@ -3416,21 +3808,41 @@ export function App() {
           <span className="whitespace-nowrap">{isSectionUser ? 'Entry' : 'Defects'}</span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => setActiveTab('summary')}
-          className={`relative flex min-h-[44px] flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
-            activeTab === 'summary'
-              ? 'bg-blue-50/70 text-blue-700'
-              : 'text-slate-500 hover:text-slate-900'
-          }`}
-        >
-          {activeTab === 'summary' && (
-            <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-blue-700" />
-          )}
-          <BarChart3 className="h-5 w-5" />
-          <span className="whitespace-nowrap">Summary</span>
-        </button>
+        {isSectionUser && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('ledger')}
+            className={`relative flex min-h-[44px] flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+              activeTab === 'ledger'
+                ? 'bg-blue-50/70 text-blue-700'
+                : 'text-slate-500 hover:text-slate-900'
+            }`}
+          >
+            {activeTab === 'ledger' && (
+              <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-blue-700" />
+            )}
+            <FileText className="h-5 w-5" />
+            <span className="whitespace-nowrap">QC Ledger</span>
+          </button>
+        )}
+
+        {!isSectionUser && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('summary')}
+            className={`relative flex min-h-[44px] flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+              activeTab === 'summary'
+                ? 'bg-blue-50/70 text-blue-700'
+                : 'text-slate-500 hover:text-slate-900'
+            }`}
+          >
+            {activeTab === 'summary' && (
+              <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-blue-700" />
+            )}
+            <BarChart3 className="h-5 w-5" />
+            <span className="whitespace-nowrap">Summary</span>
+          </button>
+        )}
 
         {!isSectionUser && (
           <button
@@ -3463,7 +3875,7 @@ export function App() {
             <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-blue-700" />
           )}
           {isSectionUser ? <Cloud className="h-5 w-5" /> : <Settings className="h-5 w-5" />}
-          <span className="whitespace-nowrap">{isSectionUser ? 'Cloud Setting' : 'Settings'}</span>
+          <span className="whitespace-nowrap">{isSectionUser ? 'Cloud' : 'Settings'}</span>
         </button>
 
         {isAIStudio && !isSectionUser && (

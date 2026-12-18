@@ -252,8 +252,8 @@ export function DashboardView({
       else lEntry.rework += qty;
       lineStats.set(lineName, lEntry);
 
-      // Stage aggregation
-      const stageName = note.stage ? `${note.stage} Line` : 'Unspecified';
+      // Location (stage) aggregation
+      const stageName = note.stage?.trim() || 'Unspecified';
       const stEntry = stageStats.get(stageName) || {
         name: stageName,
         rejected: 0,
@@ -851,7 +851,7 @@ export function DashboardView({
                 {/* Production Lines Table */}
                 <div className="border-t border-slate-200 pt-4">
                   <div className="mb-2 text-xs font-semibold text-slate-700">
-                    By Production Line &amp; Inspection Stage
+                    By Production Line &amp; Inspection Location
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-xs">
@@ -885,7 +885,7 @@ export function DashboardView({
                         {analytics.orderedStages.map((row) => (
                           <tr key={`stage-${row.name}`} className="h-9 bg-slate-50/50">
                             <td className="py-2 pr-3 font-sans font-medium text-slate-700">
-                              Stage · {row.name}
+                              Location · {row.name}
                             </td>
                             <td className="px-2 py-2 text-right text-slate-600">{row.notes}</td>
                             <td className="px-2 py-2 text-right text-red-700">

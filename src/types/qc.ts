@@ -2,7 +2,7 @@ export type ModelStatus = 'Active' | 'Discontinued';
 
 export type DispositionType = 'Rejected' | 'Rework';
 
-export type StageType = 'Before' | 'After';
+export type StageType = string;
 
 export interface ProductModel {
   id: string;
@@ -31,6 +31,22 @@ export interface ResponsibleSectionSpec {
 }
 
 export interface ProductionLineSpec {
+  id: string;
+  name: string;
+  sectionNames?: string[]; // Empty or omitted = All Sections (Shared)
+  active: boolean;
+  updatedAt: string;
+}
+
+export interface LocationSpec {
+  id: string;
+  name: string;
+  sectionNames?: string[]; // Empty or omitted = All Sections (Shared)
+  active: boolean;
+  updatedAt: string;
+}
+
+export interface DefectDescriptionSpec {
   id: string;
   name: string;
   sectionNames?: string[]; // Empty or omitted = All Sections (Shared)
